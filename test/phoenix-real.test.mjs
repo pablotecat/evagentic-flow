@@ -14,7 +14,7 @@ import { appFetch, createExecution, executionDetail, launchWebapp } from './supp
 const RAW_PHOENIX_URL = process.env.EVAGENTIC_PHOENIX_REAL_URL?.trim() ?? '';
 const SKIP_REASON = 'set EVAGENTIC_PHOENIX_REAL_URL=http://127.0.0.1:<port> to run against a real local Phoenix instance';
 const EXPECTED_PROJECT_NAME = 'Flujo en Proyecto';
-const EXPECTED_SPAN_KINDS = { execution: 'CHAIN', session: 'CHAIN', 'model-step': 'LLM' };
+const EXPECTED_SPAN_KINDS = { execution: 'chain', session: 'chain', 'model-step': 'llm' };
 const LOOPBACK_HTTP_URL = /^http:\/\/127\.0\.0\.1(?::(\d+))?$/;
 
 const parseLoopbackPhoenix = raw => {
