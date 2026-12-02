@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readSession, readTrace, readDeliverables } from '../webapp/evidence.mjs';
+import { readSession, readTrace, readTreeToolAttempts, readDeliverables } from '../webapp/evidence.mjs';
 
 const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
   ? join(process.env.LOCALAPPDATA, 'Temp/opencode') : tmpdir());
@@ -112,4 +112,49 @@ test('readDeliverables rechaza valores raros de sesion sin caer a la vista de co
   }
   assert.equal((await readDeliverables(directory, 'ses_root', null)).query.mode, 'known-sessions-explicit');
   assert.equal((await readDeliverables(directory, 'ses_root', 'ses_root')).query.mode, 'selected-session');
+});
+
+test('readTreeToolAttempts proyecta intentos del árbol acreditado desde --metrics sin contenido ni cambiar --tools', async () => {
+  const directory = await mkdtemp(join(temporary, 'webapp-evidence-tree-tools-'));
+  const captureID = randomUUID();
+  const toolRow = (arrival, sessionID, type, extra = {}) => ({
+    ...event(captureID, arrival, sessionID, 1000 + arrival * 100, {
+      type,
+      content: null,
+      messageID: `msg_${sessionID}`,
+      callID: `cal_${sessionID}`,
+      toolName: 'synthetic_actions_inspect',
+      tool: type === 'session.tool.called'
+        ? { input: { secret: 'synthetic-secret-42' }, inputText: null, output: null, error: null,
+          outcome: 'not-observed', executed: null, reportedError: null, retryOf: null, operationID: null, consumption: null }
+        : { input: null, inputText: null, output: [{ type: 'text', text: 'secret-output' }], error: null,
+          outcome: 'success', executed: true, reportedError: false, retryOf: null, operationID: null, consumption: null },
+      ...extra,
+    }),
+  });
+  const rows = [
+    event(captureID, 1, 'ses_root', 1000, { childSessionID: 'ses_child' }),
+    toolRow(2, 'ses_root', 'session.tool.called'),
+    toolRow(3, 'ses_root', 'session.tool.success'),
+    toolRow(4, 'ses_child', 'session.tool.called', { parentSessionID: 'ses_root' }),
+    toolRow(5, 'ses_child', 'session.tool.success', { parentSessionID: 'ses_root' }),
+    toolRow(6, 'ses_foreign', 'session.tool.called'),
+    toolRow(7, 'ses_foreign', 'session.tool.success'),
+  ];
+  await writeFile(join(directory, 'synthetic.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const trace = await readTrace(directory, 'ses_root');
+  assert.equal(trace.ok, true, trace.reason);
+  assert.deepEqual(trace.tools.attempts.map(attempt => attempt.sessionID), ['ses_root'],
+    'webapp tools tab scope must remain per-session');
+  const treeAttempts = await readTreeToolAttempts(directory, 'ses_root');
+  assert.equal(treeAttempts.ok, true, treeAttempts.reason);
+  assert.deepEqual(treeAttempts.attempts.map(attempt => attempt.sessionID).sort(), ['ses_child', 'ses_root']);
+  for (const attempt of treeAttempts.attempts) {
+    assert.deepEqual(Object.keys(attempt).sort(),
+      ['callID', 'calledAt', 'endedAt', 'messageID', 'outcome', 'sessionID', 'toolName']);
+  }
+  const serialized = JSON.stringify(treeAttempts.attempts);
+  assert.ok(!serialized.includes('synthetic-secret-42'));
+  assert.ok(!serialized.includes('secret-output'));
+  assert.ok(!serialized.includes('ses_foreign'));
 });
