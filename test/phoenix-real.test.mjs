@@ -274,6 +274,29 @@ test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, mod
     const promptMessageID = detail.body.execution.promptMessageID;
     assert.ok(rootSessionID, 'missing root session identifier');
 
+    const readerMetrics = inspectMetrics(instance, rootSessionID);
+    const emittedReaderSteps = readerMetrics.filter(row => row.type === 'diagnostic.model-step' && isValidInterval(row));
+    const readerStepRows = readerMetrics.filter(row => row.type === 'diagnostic.model-step');
+    assert.ok(emittedReaderSteps.length >= 1, 'independent reader did not observe any emitted model-step');
+    assert.ok(emittedReaderSteps.some(row => row.tokens?.status !== 'unknown' && row.costUSD?.status !== 'unknown'),
+      'independent reader did not observe model-step consumption metrics');
+    assert.ok(emittedReaderSteps.some(row => typeof row.firstFragmentMs === 'number'),
+      'independent reader did not accredit any first-fragment interval');
+    await page.getByRole('tab', { name: 'Traza' }).click();
+    await page.waitForFunction(() => document.querySelector('[aria-selected="true"]')?.textContent === 'Traza');
+    await page.getByRole('tablist', { name: 'Dimensiones diagnósticas de la traza' })
+      .getByRole('tab', { name: 'Métricas' }).click();
+    await page.waitForFunction(() => document.querySelector('#traza-tab-metrics')
+      ?.getAttribute('aria-selected') === 'true');
+    await page.locator('table[data-metrics-steps]').waitFor({ timeout: 30000 });
+    assert.equal(await page.locator('[data-metric-step-row]').count(), readerStepRows.length,
+      'visible metrics table did not match the independent reader step count');
+    const metricsPanelText = await page.locator('#traza-panel-metrics').innerText();
+    assert.ok(metricsPanelText.includes('estimación de OpenCode'),
+      'visible metrics panel did not label cost as an OpenCode estimate');
+    assert.ok(metricsPanelText.includes('tokens normalizados'),
+      'visible metrics panel did not label tokens as runtime-normalized');
+
     const sendButton = page.getByRole('button', { name: 'Enviar a Phoenix' });
     await sendButton.waitFor({ timeout: 30000 });
     assert.equal(await page.locator('[data-phoenix-panel]').count(), 1);
@@ -300,14 +323,6 @@ test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, mod
     assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
     assert.equal(await link.getAttribute('data-phoenix-trace'), expectedTraceID);
     assert.equal(await link.getAttribute('href'), expectedViewerURL);
-
-    const readerMetrics = inspectMetrics(instance, rootSessionID);
-    const emittedReaderSteps = readerMetrics.filter(row => row.type === 'diagnostic.model-step' && isValidInterval(row));
-    assert.ok(emittedReaderSteps.length >= 1, 'independent reader did not observe any emitted model-step');
-    assert.ok(emittedReaderSteps.some(row => row.tokens?.status !== 'unknown' && row.costUSD?.status !== 'unknown'),
-      'independent reader did not observe model-step consumption metrics');
-    assert.ok(emittedReaderSteps.some(row => typeof row.firstFragmentMs === 'number'),
-      'independent reader did not accredit any first-fragment interval');
 
     const inspected = await queryPhoenixTrace(phoenix, expectedTraceID);
     for (const span of inspected.spans) {

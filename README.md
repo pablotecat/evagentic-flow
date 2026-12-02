@@ -185,7 +185,9 @@ protocolo pueden cambiarlo después. Las versiones del servidor, dependencia SDK
 y paquete registrador tienen fuentes declaradas; archivos fuente de agentes,
 configuración y autoría de transformaciones no expuestos quedan desconocidos.
 
-Contrato y límites: [captura v1](docs/capture-v1.md).
+Contrato y límites: [captura v1](docs/capture-v1.md). Inventario de las métricas de
+la telemetría local, con fuente, paridad lector/webapp/Phoenix y límites de cada una:
+[inventario de métricas](docs/metrics-inventory.md).
 
 ## Si falla el registrador
 
