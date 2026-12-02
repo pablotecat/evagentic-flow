@@ -178,17 +178,20 @@ function printMetrics(rows, allRows) {
   const executions = new Map();
   const waits = new Map();
   const segments = new Map();
+  const executionSegments = new Map();
+  const rowSegment = new WeakMap();
   for (const row of rows) {
     const identityKey = messageKey(row);
+    if (['recorder.gap', 'recorder.failed'].includes(row.type)) {
+      segments.set(row.captureID, (segments.get(row.captureID) ?? 0) + 1);
+    }
+    rowSegment.set(row, segments.get(row.captureID) ?? 0);
     if (row.type === 'session.text.delta' && identityKey) {
       if (!fragments.has(identityKey)) fragments.set(identityKey, []);
       fragments.get(identityKey).push(row);
     }
-    if (['recorder.gap', 'recorder.failed'].includes(row.type)) {
-      segments.set(row.captureID, (segments.get(row.captureID) ?? 0) + 1);
-    }
     if (row.type.startsWith('session.execution.') && !row.lifecycle) {
-      segments.set(row.captureID, (segments.get(row.captureID) ?? 0) + 1);
+      executionSegments.set(row.captureID, (executionSegments.get(row.captureID) ?? 0) + 1);
       emit({ ...base(row, 'diagnostic.execution-interval'), intervalRef: ref(row), startedAt: null, endedAt: null,
         elapsedMs: null, durationSource: 'opencode.event.sourceTime', outcome: 'not-observed', state: 'unknown',
         reason: null, error: null, pendingWork: null, evidence: [ref(row)],
@@ -205,7 +208,7 @@ function printMetrics(rows, allRows) {
           outcome: 'not-observed', finish: null, error: null,
           durationSource: 'opencode.event.session.step.started.started-to-terminal.sourceTime',
           skillConsumption: null, dispatches: [], retries: [], results: [], evidence: [],
-          startRows: [], streamRows: [], endRows: [],
+          startRows: [], streamRows: [], endRows: [], omittedBounds: [],
           omissions: identityKey ? [] : ['incomplete-step-identity'] };
         steps.set(key, step);
       }
@@ -224,6 +227,7 @@ function printMetrics(rows, allRows) {
         step.dispatches.push({ startedAt: value?.startedAt ?? null, model, tokens: null, costUSD: null, evidence: ref(row) });
         step.startRows.push(row);
       }
+      if (!value && /^session\.step\.(streamed|ended|failed)$/.test(row.type)) step.omittedBounds.push(row);
       if (value) {
         if (value.phase === 'streamed') step.streamRows.push(row);
         if (['ended', 'failed'].includes(value.phase)) {
@@ -248,7 +252,7 @@ function printMetrics(rows, allRows) {
     if (row.lifecycle) {
       const complete = row.projectID && row.sessionID && row.sourceAggregateID && row.sourceSequence !== null;
       const group = JSON.stringify(complete ? [row.captureID, segments.get(row.captureID) ?? 0,
-        row.projectID, row.sessionID, row.sourceAggregateID]
+        executionSegments.get(row.captureID) ?? 0, row.projectID, row.sessionID, row.sourceAggregateID]
         : [row.captureID, row.arrival]);
       if (!executions.has(group)) executions.set(group, []);
       executions.get(group).push(row);
@@ -272,7 +276,7 @@ function printMetrics(rows, allRows) {
       else { wait.endedAt = row.sourceTime; wait.outcome = interaction.phase; }
     }
   }
-  for (const { startRows, streamRows, endRows, ...step } of steps.values()) {
+  for (const { startRows, streamRows, endRows, omittedBounds, ...step } of steps.values()) {
     let first = startRows.reduce((first, row) => sourceBefore(row, first) ? row : first, startRows[0]);
     if (first && !startRows.every(row => row === first || (sourceBefore(first, row)
       && (!first.measurement || !row.measurement
@@ -293,14 +297,25 @@ function printMetrics(rows, allRows) {
       ? fragmentRows.reduce((earliest, row) => row.sourceTime < earliest.sourceTime ? row : earliest)
       : null;
     step.firstFragmentAt = firstFragment?.sourceTime ?? null;
+    const omittedStreams = omittedBounds.filter(row => row.type === 'session.step.streamed');
+    const omittedEnds = omittedBounds.filter(row => row.type !== 'session.step.streamed');
+    const contradictedByOmitted = first && firstFragment && (
+      streamRows.length + omittedStreams.length > 1
+      || endRows.length + omittedEnds.length > 1
+      || omittedBounds.some(row => sourceBefore(row, first)
+        || (row.captureID === first.captureID
+          && (firstFragment.sourceTime > row.sourceTime || (step.startedAt !== null && row.sourceTime < step.startedAt))))
+    );
     const compatibleBounds = first && firstFragment
-      && !(step.providerBodyMs !== null && stream.captureID === first.captureID
-        && firstFragment.sourceTime > step.streamedAt)
-      && !(step.elapsedMs !== null && end.captureID === first.captureID
-        && firstFragment.sourceTime > step.endedAt);
+      && (!stream || stream.captureID !== first.captureID
+        || (step.providerBodyMs !== null && firstFragment.sourceTime <= step.streamedAt))
+      && (!end || end.captureID !== first.captureID
+        || (step.elapsedMs !== null && firstFragment.sourceTime <= step.endedAt))
+      && !contradictedByOmitted;
     step.firstFragmentMs = startRows.length === 1 && compatibleBounds
       && step.retries.length === 0 && streamRows.length <= 1 && endRows.length <= 1
       && firstFragment.captureID === first.captureID
+      && rowSegment.get(firstFragment) === rowSegment.get(first)
       ? elapsed(step.startedAt, firstFragment.sourceTime) : null;
     if (firstFragment) step.evidence.push(ref(firstFragment));
     else if (fragmentRows.length) step.evidence.push(...fragmentRows.map(ref));

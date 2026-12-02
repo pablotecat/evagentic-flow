@@ -436,6 +436,98 @@ test('el intervalo al primer fragmento exige despacho único medido y tiempos co
   ]));
   assert.equal(withoutStreamValid.firstFragmentAt, 125);
   assert.equal(withoutStreamValid.firstFragmentMs, 25);
+
+  for (const diagnostic of [
+    { ...common, type: 'recorder.gap', reason: 'unrecognized-session-envelope' },
+    { ...common, type: 'recorder.failed', reason: 'event-stream-or-persistence-failure' },
+  ]) {
+    const acrossDiagnostic = stepOf(await capture([
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      diagnostic,
+      delta(125),
+      event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: 2 }),
+      event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 3 }),
+    ]));
+    assert.equal(acrossDiagnostic.firstFragmentAt, 125);
+    assert.equal(acrossDiagnostic.firstFragmentMs, null);
+    assert.ok(acrossDiagnostic.omissions.includes('first-fragment-order-not-established'));
+  }
+
+  const outsideGapAndExecutionOmission = stepOf(await capture([
+    { ...common, type: 'recorder.gap', reason: 'unrecognized-session-envelope' },
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.execution.started', { messageID: null, status: 'omitted', lifecycle: null, sourceSequence: 2 }),
+    delta(125),
+    { ...common, type: 'recorder.gap', reason: 'unrecognized-session-envelope' },
+    event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: 3 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 4 }),
+  ], [{ ...common, type: 'recorder.failed', reason: 'event-stream-or-persistence-failure' }]));
+  assert.equal(outsideGapAndExecutionOmission.firstFragmentAt, 125);
+  assert.equal(outsideGapAndExecutionOmission.firstFragmentMs, 25);
+
+  for (const rows of [
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.streamed', { measurement: stream, sourceTime: 90, sourceSequence: 2 }),
+      event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 3 }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: null }),
+      event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 3 }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.ended', { measurement, sourceTime: 95, sourceSequence: 2 }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: null }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 2, sourceAggregateID: 'synthetic_other' }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.streamed', { status: 'omitted', measurement: null, sourceTime: 115, sourceSequence: 2 }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.ended', { status: 'omitted', measurement: null, sourceTime: 120, sourceSequence: 2 }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110, sourceSequence: 2 }),
+      event('session.step.ended', { status: 'unrecognized', measurement: null, sourceTime: 160, sourceSequence: 1 }),
+      delta(125),
+    ],
+    [
+      event('session.step.started', { measurement: start, sourceTime: 110 }),
+      event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 2 }),
+      event('session.step.failed', { status: 'omitted', measurement: null, sourceTime: 170, sourceSequence: 3 }),
+      delta(125),
+    ],
+  ]) {
+    const contradictoryBound = stepOf(await capture(rows));
+    assert.equal(contradictoryBound.firstFragmentAt, 125);
+    assert.equal(contradictoryBound.firstFragmentMs, null);
+    assert.ok(contradictoryBound.omissions.includes('first-fragment-order-not-established'));
+  }
+
+  const compatibleOmittedEnd = stepOf(await capture([
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.step.ended', { status: 'omitted', measurement: null, sourceTime: 160, sourceSequence: 2 }),
+    delta(125),
+  ]));
+  assert.equal(compatibleOmittedEnd.firstFragmentAt, 125);
+  assert.equal(compatibleOmittedEnd.firstFragmentMs, 25);
 });
 
 test('entrega y cancelación resuelven solo su identidad por secuencia aunque sus diarios se lean antes', async () => {
