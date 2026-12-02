@@ -128,6 +128,55 @@ const traceWithForeignStep = { ...trace, metrics: { ...trace.metrics, steps: [..
       providerReported: null }, costUSD: { ...labelMetric(null, ''),
       basis: 'runtime-estimate-not-invoice' } })] } };
 
+const toolAttempt = (sessionID, overrides = {}) => ({
+  diagnosticVersion: 1, type: 'diagnostic.tool-attempt', projectID: 'flujolibre', sessionID,
+  executionID: null, messageID: `msg_${sessionID}_attempt`, callID: 'cal_attempt01',
+  toolName: 'synthetic.actions.inspect',
+  input: { mode: 'failure', payload: { work: 'Authorized synthetic-secret-42',
+    nested: { password: 'synthetic-input-password' } } },
+  inputText: null, output: null, error: { type: 'http-error',
+    message: 'Synthetic failure synthetic-secret-42 Bearer synthetic-error-token' },
+  outcome: 'success', startedAt: 1700000001200, calledAt: 1700000001300, endedAt: 1700000001800,
+  elapsedMs: 500, durationSource: 'opencode.event.sourceTime.called-to-terminal',
+  retryOf: null, operationID: null, consumption: null, incident: null,
+  evidence: [], omissions: [], ...overrides,
+});
+
+const externalWait = (sessionID, overrides = {}) => ({
+  diagnosticVersion: 1, type: 'diagnostic.wait', projectID: 'flujolibre', sessionID,
+  executionID: null, messageID: null, callID: null, kind: 'permission', requestID: 'per_000000001',
+  startedAt: 1700000000200, endedAt: 1700000000300, elapsedMs: 100, outcome: 'replied',
+  durationSource: 'opencode.event.sourceTime', state: 'not-waiting-or-unknown',
+  evidence: [], omissions: ['external-actor-not-exposed'], ...overrides,
+});
+
+const traceWithActions = {
+  ...trace,
+  tools: { attempts: [
+    toolAttempt('ses_ROOTAAAA', { callID: 'cal_recover1', outcome: 'error',
+      calledAt: 1700000001300, endedAt: 1700000001500 }),
+    toolAttempt('ses_ROOTAAAA', { callID: 'cal_recover2', outcome: 'success',
+      calledAt: 1700000001600, endedAt: 1700000001900, error: null, output: [{ type: 'text',
+        text: 'Synthetic result synthetic-secret-42' }] }),
+    toolAttempt('ses_ROOTAAAA', { callID: 'cal_open', outcome: 'not-observed',
+      calledAt: 1700000002000, endedAt: null, error: null }),
+    toolAttempt('ses_ROOTAAAA', { callID: 'cal_nostart', outcome: 'success', startedAt: null,
+      calledAt: null, endedAt: 1700000001000, error: null, omissions: ['call-start-not-observed'] }),
+  ] },
+  timeline: {
+    intervals: trace.timeline.intervals,
+    waits: [
+      externalWait('ses_ROOTAAAA'),
+      externalWait('ses_ROOTAAAA', { kind: 'form', requestID: 'for_000000001',
+        startedAt: 1700000002200, endedAt: 1700000002400, outcome: 'cancelled' }),
+      externalWait('ses_ROOTAAAA', { requestID: 'per_000000002', startedAt: 1700000002500,
+        endedAt: null, elapsedMs: null, outcome: 'not-observed', state: 'waiting-external-decision' }),
+      externalWait('ses_ROOTAAAA', { kind: 'form', requestID: 'for_000000002', startedAt: null,
+        endedAt: 1700000002600, outcome: 'replied' }),
+    ],
+  },
+};
+
 const phoenix = createPhoenix({ baseURL: 'http://127.0.0.1:6100', syntheticProviders: ['synthetic'],
   labels: { providers: ['synthetic'], models: ['synthetic/model-a'],
     tools: ['synthetic.actions.inspect'], skills: ['observed'] } });
@@ -386,6 +435,106 @@ test('las etiquetas ausentes de las listas cerradas no se exportan', () => {
   assert.ok(!serialized.includes('evagentic.provider'));
   assert.ok(!serialized.includes('evagentic.tools_observed'));
   assert.ok(!serialized.includes('evagentic.skills_observed'));
+});
+
+test('las acciones por sesión proyectan intentos y esperas con desenlace propio y sin contenido', () => {
+  const projection = projectPhoenixTrace({ execution, evidence, trace: traceWithActions, phoenix });
+  assert.ok(projection.ok);
+  const spans = projection.payload.resourceSpans[0].scopeSpans[0].spans;
+  for (const span of spans) {
+    assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected span name ${span.name}`);
+    for (const attribute of span.attributes) {
+      assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(attribute.key), `unexpected attribute ${attribute.key}`);
+    }
+  }
+  const attempts = spans.filter(span => span.name === 'tool-attempt');
+  assert.equal(attempts.length, 2, 'only the attempts with a valid called-to-terminal interval are spans');
+  const waits = spans.filter(span => span.name === 'wait');
+  assert.equal(waits.length, 2, 'only the waits with both ends observed are spans');
+  const rootSession = spans.find(span => span.attributes.some(attribute =>
+    attribute.key === 'evagentic.relation' && attribute.value.stringValue === 'view-root'));
+  const valueOf = (span, key) => span.attributes.find(attribute => attribute.key === key)?.value;
+  assert.deepEqual(valueOf(rootSession, 'evagentic.tool_attempts_success'), { intValue: '2' });
+  assert.deepEqual(valueOf(rootSession, 'evagentic.tool_attempts_error'), { intValue: '1' });
+  assert.deepEqual(valueOf(rootSession, 'evagentic.tool_attempts_not_observed'), { intValue: '1' });
+  assert.deepEqual(valueOf(rootSession, 'evagentic.tool_attempts_without_valid_interval'), { intValue: '2' });
+  assert.deepEqual(valueOf(rootSession, 'evagentic.open_waits'), { intValue: '1' });
+  assert.deepEqual(valueOf(rootSession, 'evagentic.waits_without_observed_start'), { intValue: '1' });
+  const byAttemptOutcome = outcome => attempts.find(span =>
+    span.attributes.some(attribute => attribute.key === 'evagentic.outcome'
+      && attribute.value.stringValue === outcome));
+  const failed = byAttemptOutcome('error');
+  const succeeded = byAttemptOutcome('success');
+  assert.ok(failed && succeeded, 'the recovered failure and its later success were not kept apart');
+  assert.notEqual(failed.spanId, succeeded.spanId);
+  assert.equal(failed.status.code, 2);
+  assert.equal(succeeded.status.code, 1);
+  assert.ok(BigInt(failed.startTimeUnixNano) < BigInt(succeeded.startTimeUnixNano));
+  assert.ok(attempts.every(span => rootSession.spanId === span.parentSpanId));
+  assert.ok(attempts.every(span => span.attributes.some(attribute =>
+    attribute.key === 'openinference.span.kind' && attribute.value.stringValue === 'TOOL')));
+  assert.ok(attempts.every(span => span.attributes.some(attribute =>
+    attribute.key === 'tool.name' && attribute.value.stringValue === 'synthetic.actions.inspect')));
+  assert.ok(attempts.every(span => span.attributes.every(attribute =>
+    !['llm.token_count.prompt', 'llm.token_count.completion', 'evagentic.tokens_basis',
+      'evagentic.opencode_cost_estimate_usd'].includes(attribute.key))),
+  'consumption was attributed to a tool attempt');
+  const permissionWait = waits.find(span => span.attributes.some(attribute =>
+    attribute.key === 'evagentic.wait_kind' && attribute.value.stringValue === 'permission'));
+  const formWait = waits.find(span => span.attributes.some(attribute =>
+    attribute.key === 'evagentic.wait_kind' && attribute.value.stringValue === 'form'));
+  assert.ok(permissionWait && formWait);
+  assert.deepEqual(valueOf(permissionWait, 'evagentic.outcome'), { stringValue: 'replied' });
+  assert.deepEqual(valueOf(formWait, 'evagentic.outcome'), { stringValue: 'cancelled' });
+  assert.equal(permissionWait.status.code, 0);
+  assert.equal(formWait.status.code, 0);
+  assert.equal(permissionWait.startTimeUnixNano, '1700000000200000000');
+  assert.equal(permissionWait.endTimeUnixNano, '1700000000300000000');
+  assert.ok(waits.every(span => span.parentSpanId === rootSession.spanId));
+  assert.ok(!waits.some(span => span.attributes.some(attribute =>
+    attribute.key === 'evagentic.outcome' && attribute.value.stringValue === 'not-observed')),
+    'an open wait was emitted as a span with an invented end');
+  const serialized = JSON.stringify(projection.payload);
+  for (const forbidden of ['Synthetic failure', 'Synthetic result', 'synthetic-secret-42',
+    'synthetic-input-password', 'synthetic-error-token', 'cal_recover1', 'cal_recover2', 'cal_open',
+    'cal_nostart', 'cal_attempt01', 'per_000000001', 'per_000000002', 'for_000000001', 'for_000000002',
+    'msg_ses_ROOTAAAA_attempt']) {
+    assert.ok(!serialized.includes(forbidden), `payload leaked ${forbidden}`);
+  }
+  const repeated = projectPhoenixTrace({ execution, evidence, trace: traceWithActions, phoenix });
+  assert.deepEqual(repeated.payload, projection.payload);
+});
+
+test('los vocabularios cerrados de acciones y esperas filtran valores no reconocidos', () => {
+  const dirtyActions = {
+    ...trace,
+    tools: { attempts: [toolAttempt('ses_ROOTAAAA', { callID: 'cal_dirty', outcome: 'secret-outcome',
+      toolName: 'unlisted_tool', calledAt: 1700000001300, endedAt: 1700000001500 })] },
+    timeline: {
+      intervals: trace.timeline.intervals,
+      waits: [externalWait('ses_ROOTAAAA', { kind: 'secret-kind', requestID: 'per_dirty',
+        startedAt: 1700000000200, endedAt: 1700000000300, outcome: 'secret-outcome' })],
+    },
+  };
+  const projection = projectPhoenixTrace({ execution, evidence, trace: dirtyActions, phoenix });
+  assert.ok(projection.ok);
+  const spans = projection.payload.resourceSpans[0].scopeSpans[0].spans;
+  const serialized = JSON.stringify(projection.payload);
+  for (const leaked of ['secret-outcome', 'unlisted_tool', 'secret-kind', 'per_dirty',
+    'synthetic-secret-42', 'synthetic-input-password']) {
+    assert.ok(!serialized.includes(leaked), `vocab leaked ${leaked}`);
+  }
+  const attemptSpan = spans.find(span => span.name === 'tool-attempt');
+  assert.ok(attemptSpan);
+  assert.deepEqual(attemptSpan.attributes.find(attribute => attribute.key === 'evagentic.outcome')?.value,
+    { stringValue: 'not-observed' });
+  assert.ok(attemptSpan.attributes.every(attribute => attribute.key !== 'tool.name'));
+  assert.equal(attemptSpan.status.code, 0);
+  const waitSpan = spans.find(span => span.name === 'wait');
+  assert.ok(waitSpan);
+  assert.ok(waitSpan.attributes.every(attribute => attribute.key !== 'evagentic.wait_kind'));
+  assert.deepEqual(waitSpan.attributes.find(attribute => attribute.key === 'evagentic.outcome')?.value,
+    { stringValue: 'not-observed' });
 });
 
 test('la elegibilidad rechaza fuente desconocida, proveedor ajeno y mediciones no acreditadas', () => {

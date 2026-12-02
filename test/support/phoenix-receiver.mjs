@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { once } from 'node:events';
 
-export const PHOENIX_SPAN_NAMES = new Set(['execution', 'session', 'model-step']);
+export const PHOENIX_SPAN_NAMES = new Set(['execution', 'session', 'model-step', 'tool-attempt', 'wait']);
 
 export const PHOENIX_ALLOWED_ATTRIBUTES = new Set([
   'openinference.span.kind',
@@ -19,6 +19,14 @@ export const PHOENIX_ALLOWED_ATTRIBUTES = new Set([
   'evagentic.steps_without_valid_interval',
   'evagentic.outcome',
   'evagentic.finish',
+  'evagentic.tool_attempts_success',
+  'evagentic.tool_attempts_error',
+  'evagentic.tool_attempts_not_observed',
+  'evagentic.tool_attempts_without_valid_interval',
+  'evagentic.wait_kind',
+  'evagentic.open_waits',
+  'evagentic.waits_without_observed_start',
+  'tool.name',
   'llm.model_name',
   'evagentic.provider',
   'llm.token_count.prompt',

@@ -1919,6 +1919,17 @@ test('UI: Herramientas e intentos filtrables con llamadas abiertas, JSON despleg
   assert.equal(await page.locator('[data-outcome="not-observed"]').count(), 2);
   assert.equal(await bodyMatches(page, 'Consumo: desconocido, no cero'), 1);
   assert.equal(await bodyMatches(page, 'No se agrupan reintentos por nombre, argumentos ni proximidad'), 1);
+  const outcomesSummary = await page.locator('[data-attempt-outcomes]').innerText();
+  assert.ok(outcomesSummary.includes('1 con éxito observado'),
+    'the outcomes summary lost the recovered success count');
+  assert.ok(outcomesSummary.includes('1 con error observado'),
+    'the outcomes summary lost the observed failure count');
+  assert.ok(outcomesSummary.includes('2 sin desenlace observado'),
+    'the outcomes summary lost the attempts without observed outcome');
+  assert.ok(outcomesSummary.includes('fuera de cualquier denominador'),
+    'the outcomes summary hid the attempts excluded from a failure-rate denominator');
+  assert.ok(outcomesSummary.includes('No se publica una tasa de fallos'),
+    'the outcomes summary offered a failure rate');
   const openRows = await page.locator('[data-outcome="not-observed"]').allInnerTexts();
   assert.equal(openRows.length, 2);
   assert.ok(openRows.every(row => row.includes('sin desenlace observado')));

@@ -27,6 +27,9 @@ const ALLOWED_STEP_OUTCOMES = new Set(['ended', 'failed', 'ambiguous', 'not-obse
 const ALLOWED_STEP_FINISHES = new Set([
   'stop', 'length', 'content-filter', 'tool-calls', 'error', 'other', 'unknown',
 ]);
+const ALLOWED_ATTEMPT_OUTCOMES = new Set(['success', 'error', 'not-observed']);
+const ALLOWED_WAIT_KINDS = new Set(['form', 'permission']);
+const ALLOWED_WAIT_OUTCOMES = new Set(['replied', 'cancelled']);
 const ALLOWED_TOKEN_BASES = new Set(['runtime-normalized-unverified', 'unknown']);
 const ALLOWED_TOKEN_SOURCES = new Set([
   'opencode.event.session.step.ended.tokens', 'opencode.event.session.step.failed.tokens', 'unknown',
@@ -108,6 +111,7 @@ const arrayAttribute = (key, values) => ({
 });
 
 const stepStatusCode = outcome => outcome === 'ended' ? 1 : outcome === 'failed' ? 2 : 0;
+const attemptStatusCode = outcome => outcome === 'success' ? 1 : outcome === 'error' ? 2 : 0;
 const executionStatusCode = status => status === 'succeeded' ? 1 : status === 'failed' ? 2 : 0;
 
 const validInterval = (startMs, endMs) => typeof startMs === 'number' && Number.isFinite(startMs)
@@ -435,6 +439,95 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
   let traceEndMs = -Infinity;
   const childSpans = [];
 
+  const attempts = Array.isArray(trace?.tools?.attempts) ? trace.tools.attempts : [];
+  const waits = Array.isArray(trace?.timeline?.waits) ? trace.timeline.waits : [];
+  const attemptOutcomeCounts = new Map();
+  const attemptsWithoutValidInterval = new Map();
+  const openWaits = new Map();
+  const waitsWithoutObservedStart = new Map();
+
+  for (const attempt of attempts) {
+    const sessionID = attempt?.sessionID;
+    if (typeof sessionID !== 'string' || !sessionID) continue;
+    if (!emittedSessionSpanIDs.has(sessionID)) {
+      orphanedReferences++;
+      continue;
+    }
+    const outcome = ALLOWED_ATTEMPT_OUTCOMES.has(attempt.outcome) ? attempt.outcome : 'not-observed';
+    const counts = attemptOutcomeCounts.get(sessionID)
+      ?? { success: 0, error: 0, 'not-observed': 0 };
+    counts[outcome]++;
+    attemptOutcomeCounts.set(sessionID, counts);
+    if (!validInterval(attempt.calledAt, attempt.endedAt)) {
+      attemptsWithoutValidInterval.set(sessionID, (attemptsWithoutValidInterval.get(sessionID) ?? 0) + 1);
+      continue;
+    }
+    traceStartMs = Math.min(traceStartMs, attempt.calledAt);
+    traceEndMs = Math.max(traceEndMs, attempt.endedAt);
+    const attributes = [
+      stringAttribute('openinference.span.kind', 'TOOL'),
+      stringAttribute('evagentic.action', 'tool-attempt'),
+      stringAttribute('evagentic.outcome', outcome),
+    ];
+    if (typeof attempt.toolName === 'string' && phoenix.labels.tools.has(attempt.toolName)) {
+      attributes.push(stringAttribute('tool.name', attempt.toolName));
+    }
+    childSpans.push({
+      traceId: traceID,
+      spanId: phoenixSpanID(execution.id, 'tool-attempt',
+        JSON.stringify([sessionID, attempt.messageID ?? null, attempt.callID ?? null, attempt.calledAt])),
+      parentSpanId: emittedSessionSpanIDs.get(sessionID),
+      name: 'tool-attempt',
+      kind: 1,
+      startTimeUnixNano: nanos(attempt.calledAt),
+      endTimeUnixNano: nanos(attempt.endedAt),
+      status: { code: attemptStatusCode(outcome) },
+      attributes,
+    });
+  }
+
+  for (const wait of waits) {
+    const sessionID = wait?.sessionID;
+    if (typeof sessionID !== 'string' || !sessionID) continue;
+    if (!emittedSessionSpanIDs.has(sessionID)) {
+      orphanedReferences++;
+      continue;
+    }
+    const startedKnown = typeof wait.startedAt === 'number' && Number.isFinite(wait.startedAt)
+      && wait.startedAt > 0;
+    if (!startedKnown) {
+      waitsWithoutObservedStart.set(sessionID, (waitsWithoutObservedStart.get(sessionID) ?? 0) + 1);
+      continue;
+    }
+    if (!validInterval(wait.startedAt, wait.endedAt)) {
+      openWaits.set(sessionID, (openWaits.get(sessionID) ?? 0) + 1);
+      continue;
+    }
+    traceStartMs = Math.min(traceStartMs, wait.startedAt);
+    traceEndMs = Math.max(traceEndMs, wait.endedAt);
+    const outcome = ALLOWED_WAIT_OUTCOMES.has(wait.outcome) ? wait.outcome : 'not-observed';
+    const attributes = [
+      stringAttribute('openinference.span.kind', 'CHAIN'),
+      stringAttribute('evagentic.action', 'wait'),
+      stringAttribute('evagentic.outcome', outcome),
+    ];
+    if (ALLOWED_WAIT_KINDS.has(wait.kind)) {
+      attributes.push(stringAttribute('evagentic.wait_kind', wait.kind));
+    }
+    childSpans.push({
+      traceId: traceID,
+      spanId: phoenixSpanID(execution.id, 'wait',
+        JSON.stringify([sessionID, wait.kind ?? null, wait.requestID ?? null, wait.startedAt])),
+      parentSpanId: emittedSessionSpanIDs.get(sessionID),
+      name: 'wait',
+      kind: 1,
+      startTimeUnixNano: nanos(wait.startedAt),
+      endTimeUnixNano: nanos(wait.endedAt),
+      status: { code: 0 },
+      attributes,
+    });
+  }
+
   for (const node of nodes) {
     const spanID = emittedSessionSpanIDs.get(node.sessionID);
     if (!spanID) continue;
@@ -462,6 +555,18 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
     if (skillLabels.length) attributes.push(arrayAttribute('evagentic.skills_observed', skillLabels));
     const missingSteps = stepsWithoutValidInterval.get(node.sessionID) ?? 0;
     if (missingSteps) attributes.push(intAttribute('evagentic.steps_without_valid_interval', missingSteps));
+    const attemptOutcomes = attemptOutcomeCounts.get(node.sessionID);
+    if (attemptOutcomes) {
+      attributes.push(intAttribute('evagentic.tool_attempts_success', attemptOutcomes.success));
+      attributes.push(intAttribute('evagentic.tool_attempts_error', attemptOutcomes.error));
+      attributes.push(intAttribute('evagentic.tool_attempts_not_observed', attemptOutcomes['not-observed']));
+    }
+    const missingAttempts = attemptsWithoutValidInterval.get(node.sessionID) ?? 0;
+    if (missingAttempts) attributes.push(intAttribute('evagentic.tool_attempts_without_valid_interval', missingAttempts));
+    const openWaitCount = openWaits.get(node.sessionID) ?? 0;
+    if (openWaitCount) attributes.push(intAttribute('evagentic.open_waits', openWaitCount));
+    const missingWaitStarts = waitsWithoutObservedStart.get(node.sessionID) ?? 0;
+    if (missingWaitStarts) attributes.push(intAttribute('evagentic.waits_without_observed_start', missingWaitStarts));
     let parentSpanId;
     if (relation === 'view-root') {
       parentSpanId = executionSpanID;
