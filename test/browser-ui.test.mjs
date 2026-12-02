@@ -1994,6 +1994,8 @@ const metricStep = (index, overrides = {}) => ({
   endedAt: 2500,
   elapsedMs: 1500,
   providerBodyMs: 100,
+  firstFragmentAt: 1080,
+  firstFragmentMs: 80,
   outcome: 'ended',
   state: 'ended',
   finish: 'stop',
@@ -2020,6 +2022,8 @@ const metricsFixture = () => ({
       endedAt: null,
       elapsedMs: null,
       providerBodyMs: null,
+      firstFragmentAt: null,
+      firstFragmentMs: null,
       outcome: 'not-observed',
       finish: null,
       dispatches: [
@@ -2119,6 +2123,7 @@ test('UI: Métricas en tabla con tokens desglosados, desconocidos sin cero, cons
   assert.ok(detailsText.includes('429'));
   assert.ok(detailsText.includes('consumo y espera real por intento desconocidos'));
   assert.ok(detailsText.includes('Fuente de duración: opencode.event.session.step.started.started-to-terminal.sourceTime'));
+  assert.ok(detailsText.includes('Tiempo hasta el primer fragmento observado: desconocido'));
 
   await page.locator('details[data-metric-details] summary').nth(0).click();
   const firstDetailsText = await page.locator('details[data-metric-details]').nth(0).innerText();
@@ -2126,6 +2131,8 @@ test('UI: Métricas en tabla con tokens desglosados, desconocidos sin cero, cons
   assert.ok(firstDetailsText.includes('alcance: model-step'));
   assert.ok(firstDetailsText.includes('runtime-normalized-unverified'));
   assert.ok(firstDetailsText.includes('runtime-estimate-not-invoice'));
+  assert.ok(firstDetailsText.includes('Tiempo hasta el primer fragmento observado: 80 ms'));
+  assert.ok(firstDetailsText.includes('Cuerpo del proveedor (inicio observado del despacho a su fin): 100 ms'));
 
   const measurementsText = await page.locator('table[data-metrics-measurements]').innerText();
   assert.ok(measurementsText.includes('compaction'));

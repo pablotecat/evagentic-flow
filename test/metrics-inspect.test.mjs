@@ -288,6 +288,70 @@ test('límites fuente invertidos o múltiples no fabrican una duración precisa'
   }
 });
 
+test('el intervalo al primer fragmento exige despacho único medido y tiempos compatibles, sin sustitutos', async () => {
+  const start = { ...measurement, phase: 'started', startedAt: 100,
+    model: { providerID: 'synthetic', id: 'synthetic' }, tokens: null, costUSD: null, finish: null };
+  const stream = { ...measurement, phase: 'streamed', tokens: null, costUSD: null, finish: null };
+  const delta = (sourceTime, extra = {}) => ({ ...event('session.text.delta', {
+    status: 'omitted', sourceTime, sourceSequence: null, sourceVersion: null, sourceAggregateID: null,
+    measurement: null, omissions: ['event-payload-not-captured'], ...extra }) });
+  const baseRows = extra => [
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: 2 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 3 }),
+    ...extra ?? [],
+  ];
+  const stepOf = directory => inspect(directory, 'session_root', '--metrics').trim().split('\n').map(JSON.parse)
+    .find(row => row.type === 'diagnostic.model-step');
+
+  const measured = stepOf(await capture(baseRows([delta(125), delta(140, { sourceSequence: 1 })])));
+  assert.equal(measured.firstFragmentAt, 125);
+  assert.equal(measured.firstFragmentMs, 25);
+  assert.ok(measured.evidence.some(row => row.type === 'session.text.delta'));
+  assert.ok(!measured.omissions.includes('first-fragment-not-observed'));
+
+  const absent = stepOf(await capture(baseRows()));
+  assert.equal(absent.firstFragmentAt, null);
+  assert.equal(absent.firstFragmentMs, null);
+  assert.ok(absent.omissions.includes('first-fragment-not-observed'));
+  assert.ok(!absent.omissions.includes('first-fragment-order-not-established'));
+
+  const inverted = stepOf(await capture(baseRows([delta(90)])));
+  assert.equal(inverted.firstFragmentAt, 90);
+  assert.equal(inverted.firstFragmentMs, null);
+  assert.ok(inverted.omissions.includes('first-fragment-order-not-established'));
+
+  const multipleDispatches = stepOf(await capture([
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.step.started', { measurement: { ...start, startedAt: 140 }, sourceTime: 140, sourceSequence: 2 }),
+    event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: 3 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 4 }),
+    delta(125),
+  ]));
+  assert.equal(multipleDispatches.firstFragmentAt, 125);
+  assert.equal(multipleDispatches.firstFragmentMs, null);
+  assert.ok(multipleDispatches.omissions.includes('first-fragment-order-not-established'));
+  assert.ok(multipleDispatches.omissions.includes('multiple-dispatches-body-duration-not-attributable'));
+
+  const unmeasuredStart = stepOf(await capture([
+    event('session.step.started', { status: 'omitted', measurement: null }),
+    event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: 3 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 4 }),
+    delta(125),
+  ]));
+  assert.equal(unmeasuredStart.firstFragmentAt, 125);
+  assert.equal(unmeasuredStart.firstFragmentMs, null);
+  assert.ok(unmeasuredStart.omissions.includes('dispatch-measurement-not-observed'));
+  assert.ok(unmeasuredStart.omissions.includes('first-fragment-order-not-established'));
+
+  for (const extra of [{ messageID: 'msg_other' }, { messageID: null }, { sessionID: 'session_other' }, { sessionID: null }]) {
+    const foreign = stepOf(await capture(baseRows([delta(125, extra)])));
+    assert.equal(foreign.firstFragmentAt, null, `fragment must not be attributed with ${JSON.stringify(extra)}`);
+    assert.equal(foreign.firstFragmentMs, null);
+    assert.ok(foreign.omissions.includes('first-fragment-not-observed'));
+  }
+});
+
 test('entrega y cancelación resuelven solo su identidad por secuencia aunque sus diarios se lean antes', async () => {
   const admission = messageID => event('session.inbox.enqueued', { messageID,
     content: { role: 'user', text: 'Synthetic pending work' } });

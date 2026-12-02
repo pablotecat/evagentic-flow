@@ -26,7 +26,8 @@ const step = (sessionID, overrides = {}) => ({
   costUSD: { ...labelMetric(0.042, 'opencode.event.session.step.ended.cost'),
     basis: 'runtime-estimate-not-invoice' },
   startedAt: 1700000001000, streamedAt: 1700000002200, endedAt: 1700000004000,
-  elapsedMs: 3000, providerBodyMs: 1200, outcome: 'ended', finish: 'stop', error: null,
+  elapsedMs: 3000, providerBodyMs: 1200, firstFragmentAt: 1700000001200, firstFragmentMs: 200,
+  outcome: 'ended', finish: 'stop', error: null,
   state: 'ended', ...overrides,
 });
 
@@ -111,7 +112,7 @@ const trace = {
     steps: [
       step('ses_ROOTAAAA'),
       step('ses_CHILDAABB', { messageID: null, startedAt: null, endedAt: null, streamedAt: null,
-        providerBodyMs: null, elapsedMs: null }),
+        providerBodyMs: null, firstFragmentAt: null, firstFragmentMs: null, elapsedMs: null }),
     ],
     measurements: [],
   },
@@ -369,7 +370,7 @@ test('la traza mínima conserva modelo, tokens normalizados sin total y coste es
   assert.deepEqual(valueOf('evagentic.cost_basis'), { stringValue: 'runtime-estimate-not-invoice' });
   assert.deepEqual(valueOf('evagentic.tokens_source'),
     { stringValue: 'opencode.event.session.step.ended.tokens' });
-  assert.deepEqual(valueOf('evagentic.time_to_first_fragment_ms'), { intValue: '1200' });
+  assert.deepEqual(valueOf('evagentic.time_to_first_fragment_ms'), { intValue: '200' });
   const rootSession = spans.find(span => span.attributes.some(attribute =>
     attribute.key === 'evagentic.relation' && attribute.value.stringValue === 'view-root'));
   const tools = rootSession.attributes.find(attribute => attribute.key === 'evagentic.tools_observed');
@@ -386,6 +387,25 @@ test('las etiquetas ausentes de las listas cerradas no se exportan', () => {
   assert.ok(!serialized.includes('evagentic.provider'));
   assert.ok(!serialized.includes('evagentic.tools_observed'));
   assert.ok(!serialized.includes('evagentic.skills_observed'));
+});
+
+test('el intervalo al primer fragmento se exporta sólo acreditado, nunca como fin del cuerpo del proveedor', () => {
+  const bodyOnly = { ...trace, metrics: { ...trace.metrics, steps: [
+    step('ses_ROOTAAAA', { providerBodyMs: 1200, firstFragmentAt: null, firstFragmentMs: null }),
+  ], measurements: [] } };
+  const projection = projectPhoenixTrace({ execution, evidence, trace: bodyOnly, phoenix });
+  assert.ok(projection.ok);
+  const spans = projection.payload.resourceSpans[0].scopeSpans[0].spans;
+  for (const span of spans.filter(candidate => candidate.name === 'model-step')) {
+    assert.ok(span.attributes.every(attribute => attribute.key !== 'evagentic.time_to_first_fragment_ms'),
+      'the provider body end must not be projected as the first-fragment interval');
+  }
+  const accredited = projectPhoenixTrace({ execution, evidence, trace, phoenix });
+  const modelStep = accredited.payload.resourceSpans[0].scopeSpans[0].spans
+    .find(span => span.name === 'model-step');
+  const firstFragment = modelStep.attributes.find(attribute =>
+    attribute.key === 'evagentic.time_to_first_fragment_ms');
+  assert.deepEqual(firstFragment?.value, { intValue: '200' });
 });
 
 test('la elegibilidad rechaza fuente desconocida, proveedor ajeno y mediciones no acreditadas', () => {

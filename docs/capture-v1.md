@@ -617,6 +617,19 @@ los omitidos/no reconocidos) queda
 secuencia comparable y tiempos no invertidos; en otro caso declara
 `provider-body-order-not-established`. Varios límites `streamed` no se colapsan
 por orden de archivo (`multiple-step-streams-not-collapsed`).
+`firstFragmentMs` mide desde el inicio observado del despacho hasta el primer
+fragmento de texto observado del mismo mensaje: el sobre del
+`session.text.delta` más antiguo por identidad completa proyecto+sesión+mensaje,
+sin contenido ni reloj local de observación. No son sustitutos el inicio de un
+bloque de texto, el fin del cuerpo del proveedor (`streamed`), la hora de
+escritura del diario ni el límite `session.text.ended`. Los `delta` no exponen
+secuencia pública del agregado, así que el orden se acredita con los tiempos
+observados del runtime no invertidos respecto al inicio medido del despacho.
+Con varios despachos, despacho sin medición o tiempos invertidos, el intervalo
+queda `null` (`first-fragment-order-not-established`); sin un `delta`
+atribuible, `first-fragment-not-observed`. `firstFragmentAt` conserva el momento
+observado del fragmento aunque el intervalo no sea atribuible. No es TTFT ni
+tiempo hasta el renderizado.
 En herramientas va de `called` al terminal; en ejecución y espera usa sus
 eventos públicos. Son **intervalos transcurridos**, no tiempo de CPU, trabajo
 exclusivo ni intervalos a sumar: pueden solaparse e incluir esperas.

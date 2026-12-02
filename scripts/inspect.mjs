@@ -172,10 +172,16 @@ function printMetrics(rows, allRows) {
       'auxiliary-usage-attribution-not-exposed', 'skill-consumption-not-exposed'],
     recorderDiagnostics: rows.filter(globalRecord).map(row => ({ ...ref(row), reason: row.reason ?? null })) });
   const steps = new Map();
+  const fragments = new Map();
   const executions = new Map();
   const waits = new Map();
   const segments = new Map();
   for (const row of rows) {
+    if (row.type === 'session.text.delta' && row.projectID && row.sessionID && row.messageID) {
+      const fragmentKey = JSON.stringify([row.projectID, row.sessionID, row.messageID]);
+      if (!fragments.has(fragmentKey)) fragments.set(fragmentKey, []);
+      fragments.get(fragmentKey).push(row);
+    }
     if (['recorder.gap', 'recorder.failed'].includes(row.type)) {
       segments.set(row.captureID, (segments.get(row.captureID) ?? 0) + 1);
     }
@@ -194,7 +200,8 @@ function printMetrics(rows, allRows) {
         step = { ...base(row, 'diagnostic.model-step'),
           model: metric(null, null, 'model-step'), tokens: { ...metric(null, null, 'model-step'), providerReported: null },
           costUSD: metric(null, null, 'model-step'), startedAt: null, streamedAt: null, endedAt: null,
-          elapsedMs: null, providerBodyMs: null, outcome: 'not-observed', finish: null, error: null,
+          elapsedMs: null, providerBodyMs: null, firstFragmentMs: null, firstFragmentAt: null,
+          outcome: 'not-observed', finish: null, error: null,
           durationSource: 'opencode.event.session.step.started.started-to-terminal.sourceTime',
           skillConsumption: null, dispatches: [], retries: [], results: [], evidence: [],
           startRows: [], streamRows: [], endRows: [],
@@ -278,6 +285,18 @@ function printMetrics(rows, allRows) {
       && (!row.measurement || row.measurement.startedAt <= end.sourceTime)) ? elapsed(step.startedAt, step.endedAt) : null;
     step.providerBodyMs = startRows.length === 1 && stream && sourceBefore(first, stream)
       ? elapsed(step.startedAt, step.streamedAt) : null;
+    const fragmentRows = step.projectID && step.sessionID && step.messageID
+      ? fragments.get(JSON.stringify([step.projectID, step.sessionID, step.messageID])) ?? [] : [];
+    const firstFragment = fragmentRows.length
+      ? fragmentRows.reduce((earliest, row) => row.sourceTime < earliest.sourceTime ? row : earliest) : null;
+    step.firstFragmentAt = firstFragment?.sourceTime ?? null;
+    step.firstFragmentMs = startRows.length === 1 && firstFragment && step.startedAt !== null
+      && firstFragment.sourceTime >= step.startedAt ? firstFragment.sourceTime - step.startedAt : null;
+    if (firstFragment) step.evidence.push(ref(firstFragment));
+    else step.omissions.push('first-fragment-not-observed');
+    if (firstFragment && step.firstFragmentMs === null) {
+      step.omissions.push('first-fragment-order-not-established');
+    }
     if (first && end && step.startedAt !== null && step.elapsedMs === null) step.omissions.push('step-duration-order-not-established');
     if (startRows.length === 1 && stream && step.providerBodyMs === null) step.omissions.push('provider-body-order-not-established');
     if (streamRows.length > 1) step.omissions.push('multiple-step-streams-not-collapsed');

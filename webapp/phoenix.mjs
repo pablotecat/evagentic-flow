@@ -537,8 +537,9 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
       attributes.push(stringAttribute('evagentic.cost_basis', costBasis));
       attributes.push(stringAttribute('evagentic.cost_source', costSource));
     }
-    if (typeof step.providerBodyMs === 'number' && Number.isFinite(step.providerBodyMs) && step.providerBodyMs >= 0) {
-      attributes.push(intAttribute('evagentic.time_to_first_fragment_ms', Math.trunc(step.providerBodyMs)));
+    if (typeof step.firstFragmentMs === 'number' && Number.isFinite(step.firstFragmentMs)
+      && step.firstFragmentMs >= 0) {
+      attributes.push(intAttribute('evagentic.time_to_first_fragment_ms', Math.trunc(step.firstFragmentMs)));
     }
     childSpans.push({
       traceId: traceID,

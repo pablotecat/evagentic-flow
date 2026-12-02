@@ -1143,6 +1143,10 @@ test('la proyección backend por modelo separa desconocido, ambiguo, fallido, au
           error: { type: 'http-error', message: 'Synthetic step failure', status: 500 } },
         ...extra,
       });
+    const deltaRow = (sessionID, messageID) => eventRow(sessionID, messageID, 'session.text.delta', {
+      status: 'omitted', measurement: null, content: null, sourceSequence: null, sourceVersion: null,
+      sourceAggregateID: null, omissions: ['event-payload-not-captured'],
+    });
 
     const alpha = { providerID: 'synthetic', id: 'alpha' };
     const zeroModel = { providerID: 'synthetic', id: 'zero' };
@@ -1152,6 +1156,7 @@ test('la proyección backend por modelo separa desconocido, ambiguo, fallido, au
     const otherModel = { providerID: 'synthetic', id: 'other' };
 
     stepStarted(rootSessionID, 'msg_alpha_ok', alpha);
+    deltaRow(rootSessionID, 'msg_alpha_ok');
     eventRow(rootSessionID, 'msg_alpha_ok', 'session.step.retried', {
       retry: { kind: 'model', attempt: 1, at: clock + 50,
         error: { type: 'rate-limit', message: 'Synthetic retry', status: 429 } },
@@ -1173,6 +1178,8 @@ test('la proyección backend por modelo separa desconocido, ambiguo, fallido, au
     stepEnded(rootSessionID, 'msg_alpha_ambig', tok(800, 80), 8);
 
     stepStarted(rootSessionID, 'msg_zero', zeroModel);
+    deltaRow(rootSessionID, 'msg_zero');
+    deltaRow(rootSessionID, 'msg_zero');
     stepEnded(rootSessionID, 'msg_zero', tok(10, 5), 0);
 
     stepStarted(rootSessionID, 'msg_micro', microModel);
@@ -1239,6 +1246,18 @@ test('la proyección backend por modelo separa desconocido, ambiguo, fallido, au
     const readerRows = runReader({ captureDirectory }, rootSessionID, '--metrics');
     const readerSteps = readerRows.filter(row => row.type === 'diagnostic.model-step');
     assert.equal(rootTrace.metrics.steps.length, readerSteps.length);
+    const zeroStep = rootTrace.metrics.steps.find(step => step.messageID === 'msg_zero');
+    const readerZeroStep = readerSteps.find(step => step.messageID === 'msg_zero');
+    assert.equal(zeroStep.firstFragmentMs, 10,
+      'a single measured dispatch and one accredited fragment yield the interval (dispatch start is at the started event)');
+    assert.equal(zeroStep.firstFragmentMs, readerZeroStep.firstFragmentMs);
+    assert.equal(zeroStep.firstFragmentAt, readerZeroStep.firstFragmentAt);
+    const alphaStep = rootTrace.metrics.steps.find(step => step.messageID === 'msg_alpha_ok');
+    const readerAlphaStep = readerSteps.find(step => step.messageID === 'msg_alpha_ok');
+    assert.equal(alphaStep.firstFragmentAt, readerAlphaStep.firstFragmentAt);
+    assert.equal(alphaStep.firstFragmentMs, null,
+      'a fragment between two dispatches does not attribute an unambiguous interval');
+    assert.ok(alphaStep.omissions.includes('first-fragment-order-not-established'));
     assert.equal(rootTrace.metrics.measurements.length, 2,
       'session-total and compaction measurements must stay visible outside model aggregates');
 

@@ -315,8 +315,18 @@ export function TraceMetricsView({ trace }: Props) {
                     <p>Tokens ({metricProvenance(step.tokens)})</p>
                     <p>Coste ({metricProvenance(step.costUSD)})</p>
                     <p>
-                      Tiempos: inicio {isoOrUnobserved(step.startedAt)} · primer byte {' '}
-                      {isoOrUnobserved(step.streamedAt)} · fin {isoOrUnobserved(step.endedAt)} · cuerpo del proveedor:{' '}
+                      Tiempos: inicio {isoOrUnobserved(step.startedAt)} · primer fragmento observado {' '}
+                      {isoOrUnobserved(step.firstFragmentAt)} · fin del cuerpo del proveedor {' '}
+                      {isoOrUnobserved(step.streamedAt)} · fin {isoOrUnobserved(step.endedAt)}
+                    </p>
+                    <p data-metric-first-fragment>
+                      Tiempo hasta el primer fragmento observado:{' '}
+                      {step.firstFragmentMs === null || step.firstFragmentMs === undefined
+                        ? 'desconocido' : `${step.firstFragmentMs} ms`}
+                      {' '}(desde el inicio observado del despacho; no es TTFT ni tiempo hasta el renderizado)
+                    </p>
+                    <p>
+                      Cuerpo del proveedor (inicio observado del despacho a su fin):{' '}
                       {step.providerBodyMs === null || step.providerBodyMs === undefined
                         ? 'desconocido' : `${step.providerBodyMs} ms`}
                     </p>

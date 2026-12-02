@@ -37,7 +37,14 @@ de los ADR 0005 y 0007: las conserva.
     potencialmente solapadas (`reasoning`, `cache`) sin un total no solapado definido.
   - Estimación de OpenCode en USD (`evagentic.opencode_cost_estimate_usd`) con su fuente y
     su base; intervalo al primer fragmento (`evagentic.time_to_first_fragment_ms`) sólo si
-    el lector lo acreditó.
+    el lector lo acreditó. Desde [#56](https://github.com/pablotecat/evagentic-flow/issues/56)
+    ese intervalo proyecta exclusivamente el `firstFragmentMs` del lector —del inicio observado
+    del despacho al primer fragmento de texto observado—, nunca el fin del cuerpo del proveedor
+    (`providerBodyMs`) ni otro sustituto; sin acreditación, el atributo se omite. Ninguna
+    métrica nativa de Phoenix tiene ese significado (ni la latencia del span, ni TTFT, ni
+    tiempo hasta el renderizado), de modo que la proyección no las usa: el número llega como
+    atributo del span `model-step` y la webapp sigue siendo la vista que lo rotula «tiempo
+    hasta el primer fragmento observado».
   - Proveedor, modelo, herramienta y skill sólo se exportan como etiquetas de listas
     cerradas declaradas; las ausentes se omiten. No se copian contenidos, argumentos,
     resultados, entregables, rutas, identidad del proyecto, credenciales ni errores en
@@ -95,7 +102,9 @@ de los ADR 0005 y 0007: las conserva.
   `llm.token_count.total`, timestamps exclusivamente del runtime sin usar
   `createdAt`/`finishedAt` del índice, omisión de spans incompletos sin timestamps válidos
   y prevención de relaciones colgantes o falsa causalidad, contadores explícitos de
-  huecos, rechazo de pasos/mediciones con fuente desconocida o ajena, codificación y
+  huecos, rechazo de pasos/mediciones con fuente desconocida o ajena, intervalo al primer
+  fragmento exportado sólo cuando el lector lo acreditó y nunca a partir del fin del
+  cuerpo del proveedor, codificación y
   decodificación OTLP/HTTP Protobuf (`application/x-protobuf`, rechazo 415/422 en
   receptor), acreditación GraphQL Relay Connection exigiendo nombre exacto de proyecto,
   consistencia eventual con espera acotada, ausencia de enlace tras 2xx no acreditado, y
