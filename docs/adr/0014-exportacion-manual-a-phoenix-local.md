@@ -37,7 +37,14 @@ de los ADR 0005 y 0007: las conserva.
     potencialmente solapadas (`reasoning`, `cache`) sin un total no solapado definido.
   - Estimación de OpenCode en USD (`evagentic.opencode_cost_estimate_usd`) con su fuente y
     su base; intervalo al primer fragmento (`evagentic.time_to_first_fragment_ms`) sólo si
-    el lector lo acreditó.
+    el lector lo acreditó. Desde [#56](https://github.com/pablotecat/evagentic-flow/issues/56)
+    ese intervalo proyecta exclusivamente el `firstFragmentMs` del lector —del inicio observado
+    del despacho al primer fragmento de texto observado—, nunca el fin del cuerpo del proveedor
+    (`providerBodyMs`) ni otro sustituto; sin acreditación, el atributo se omite. Ninguna
+    métrica nativa de Phoenix tiene ese significado (ni la latencia del span, ni TTFT, ni
+    tiempo hasta el renderizado), de modo que la proyección no las usa: el número llega como
+    atributo del span `model-step` y la webapp sigue siendo la vista que lo rotula «tiempo
+    hasta el primer fragmento observado».
   - Proveedor, modelo, herramienta y skill sólo se exportan como etiquetas de listas
     cerradas declaradas; las ausentes se omiten. No se copian contenidos, argumentos,
     resultados, entregables, rutas, identidad del proyecto, credenciales ni errores en
@@ -95,7 +102,9 @@ de los ADR 0005 y 0007: las conserva.
   `llm.token_count.total`, timestamps exclusivamente del runtime sin usar
   `createdAt`/`finishedAt` del índice, omisión de spans incompletos sin timestamps válidos
   y prevención de relaciones colgantes o falsa causalidad, contadores explícitos de
-  huecos, rechazo de pasos/mediciones con fuente desconocida o ajena, codificación y
+  huecos, rechazo de pasos/mediciones con fuente desconocida o ajena, intervalo al primer
+  fragmento exportado sólo cuando el lector lo acreditó y nunca a partir del fin del
+  cuerpo del proveedor, codificación y
   decodificación OTLP/HTTP Protobuf (`application/x-protobuf`, rechazo 415/422 en
   receptor), acreditación GraphQL Relay Connection exigiendo nombre exacto de proyecto,
   consistencia eventual con espera acotada, ausencia de enlace tras 2xx no acreditado, y
@@ -103,7 +112,9 @@ de los ADR 0005 y 0007: las conserva.
 - `test/webapp.test.mjs`: contra la instancia aislada y el proveedor sintético: apagada
   por defecto (`403`), rechazo sobre índice en `review-required` (`503`), envío antes del
   cierre (`409`), envío OTLP Protobuf decodificado y acreditado vía GraphQL Relay
-  Connection al receptor local, enlace `/redirects/traces/{traceID}`, diario y tráfico
+  Connection al receptor local, enlace `/redirects/traces/{traceID}`, contraste de
+  `evagentic.time_to_first_fragment_ms` contra el lector (sólo `firstFragmentMs`
+  acreditado, nunca `providerBodyMs` ni texto del fragmento), diario y tráfico
   sintético inalterados, y avería del receptor con error sanitizado y evidencia intacta.
 - `test/browser-ui.test.mjs`: panel en la interfaz, enlace `/redirects/traces/{traceID}`
   con `target="_blank"` y `rel="noopener noreferrer"` sólo tras acreditación, error
@@ -130,7 +141,8 @@ de los ADR 0005 y 0007: las conserva.
     enviado de cualquier total o resumen de coste derivado que Phoenix calcule aparte en
     su propio modelo/vista), correspondencia paso a paso entre los `model-step` emitidos y
     el lector independiente con la estimación de coste de OpenCode distinguible por base y
-    fuente, exclusión de señuelos, resolución en otra pestaña a la URL final del proyecto
+    fuente y `evagentic.time_to_first_fragment_ms` desde `firstFragmentMs` acreditado (nunca
+    `providerBodyMs` ni texto), exclusión de señuelos, resolución en otra pestaña a la URL final del proyecto
     y traza exactos (por GlobalID de GraphQL o `traceId` exacto, sin aceptar la ruta
     previa a la redirección, listados ni otras trazas), y preservación del diario sin
     relanzar; además de una prueba separada de fallo visible contra un puerto loopback
@@ -169,3 +181,9 @@ de los ADR 0005 y 0007: las conserva.
   borrado en Phoenix.
 - **Distinción de costes:** el coste estimado se publica sólo como estimación de OpenCode
   con su fuente y base; Phoenix puede calcular el suyo aparte y su vista lo distingue.
+- **Intervalo al primer fragmento en Phoenix sólo como atributo (#56):** Phoenix no tiene
+  una métrica nativa con el significado de «tiempo hasta el primer fragmento observado»
+  (no es latencia del span, ni TTFT, ni tiempo hasta el renderizado). La exportación envía
+  únicamente el atributo `evagentic.time_to_first_fragment_ms` cuando el lector lo
+  acredita, nunca `providerBodyMs` ni texto del fragmento; la webapp conserva el rótulo
+  explícito y la causa cuando no puede acreditarse.
