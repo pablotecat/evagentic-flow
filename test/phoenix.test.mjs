@@ -8,7 +8,8 @@ import { once } from 'node:events';
 import { loadAppConfig, startApp } from '../webapp/server.mjs';
 import { PHOENIX_PROJECT_NAME, createPhoenix, encodeOtlpTraceRequest, phoenixTraceID,
   phoenixEligibility, projectPhoenixTrace, sendPhoenixTrace, verifyPhoenixTrace } from '../webapp/phoenix.mjs';
-import { decodeOtlpTraceRequest, startPhoenixReceiver } from './support/phoenix-receiver.mjs';
+import { PHOENIX_ALLOWED_ATTRIBUTES, PHOENIX_SPAN_NAMES, decodeOtlpTraceRequest,
+  startPhoenixReceiver } from './support/phoenix-receiver.mjs';
 
 const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
   ? join(process.env.LOCALAPPDATA, 'Temp/opencode') : tmpdir());
@@ -175,15 +176,6 @@ test('la configuración local no versionada no puede habilitar la exportación a
 test('la proyección contiene sólo campos estructurales, vocabularios cerrados y sin total de tokens', () => {
   const projection = projectPhoenixTrace({ execution, evidence, trace: traceWithForeignStep, phoenix });
   assert.ok(projection.ok);
-  const allowedAttributes = new Set(['openinference.span.kind', 'evagentic.action',
-    'evagentic.status', 'evagentic.dispatch', 'evagentic.capture_gap_rows', 'evagentic.orphaned_references',
-    'evagentic.incomplete_sessions_omitted', 'evagentic.incomplete_intervals_omitted',
-    'evagentic.relation', 'evagentic.phase', 'evagentic.tools_observed', 'evagentic.skills_observed',
-    'evagentic.steps_without_valid_interval', 'evagentic.outcome', 'evagentic.finish',
-    'llm.model_name', 'evagentic.provider', 'llm.token_count.prompt', 'llm.token_count.completion',
-    'evagentic.tokens_basis', 'evagentic.tokens_source',
-    'evagentic.opencode_cost_estimate_usd', 'evagentic.cost_basis', 'evagentic.cost_source',
-    'evagentic.time_to_first_fragment_ms', 'openinference.project.name', 'service.name']);
   const allowedSpanKeys = new Set(['traceId', 'spanId', 'parentSpanId', 'name', 'kind',
     'startTimeUnixNano', 'endTimeUnixNano', 'status', 'attributes']);
   const scopeSpans = projection.payload.resourceSpans[0].scopeSpans;
@@ -198,9 +190,10 @@ test('la proyección contiene sólo campos estructurales, vocabularios cerrados 
     { key: 'openinference.project.name', value: { stringValue: PHOENIX_PROJECT_NAME } });
   const spanIDSet = new Set(spans.map(span => span.spanId));
   for (const span of spans) {
+    assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected span name ${span.name}`);
     for (const key of Object.keys(span)) assert.ok(allowedSpanKeys.has(key), `unexpected span key ${key}`);
     for (const attribute of span.attributes) {
-      assert.ok(allowedAttributes.has(attribute.key), `unexpected attribute ${attribute.key}`);
+      assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(attribute.key), `unexpected attribute ${attribute.key}`);
       assert.notEqual(attribute.key, 'llm.token_count.total');
     }
     assert.match(span.traceId, /^[0-9a-f]{32}$/);

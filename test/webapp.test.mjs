@@ -9,7 +9,8 @@ import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { eventually, fixture, records } from './support/instance.mjs';
 import { appFetch, createExecution, executionDetail, launchExecution, launchWebapp, replyInteraction } from './support/webapp.mjs';
-import { startPhoenixReceiver } from './support/phoenix-receiver.mjs';
+import { PHOENIX_ALLOWED_ATTRIBUTES, PHOENIX_SPAN_NAMES,
+  startPhoenixReceiver } from './support/phoenix-receiver.mjs';
 import { startApp } from '../webapp/server.mjs';
 import { createEvaluationReader } from '../webapp/evaluation.mjs';
 
@@ -1470,17 +1471,6 @@ test('las rúbricas y evaluaciones leen fixtures sintéticos de sólo lectura si
   assert.equal(brokenRubrics.rubrics, null);
 });
 
-const PHOENIX_SPAN_NAMES = new Set(['execution', 'session', 'model-step']);
-const PHOENIX_ALLOWED_ATTRIBUTES = new Set(['openinference.span.kind', 'evagentic.action',
-  'evagentic.status', 'evagentic.dispatch', 'evagentic.capture_gap_rows', 'evagentic.orphaned_references',
-  'evagentic.incomplete_sessions_omitted', 'evagentic.incomplete_intervals_omitted',
-  'evagentic.relation', 'evagentic.phase', 'evagentic.tools_observed', 'evagentic.skills_observed',
-  'evagentic.steps_without_valid_interval', 'evagentic.outcome', 'evagentic.finish',
-  'llm.model_name', 'evagentic.provider', 'llm.token_count.prompt', 'llm.token_count.completion',
-  'evagentic.tokens_basis', 'evagentic.tokens_source',
-  'evagentic.opencode_cost_estimate_usd', 'evagentic.cost_basis', 'evagentic.cost_source',
-  'evagentic.time_to_first_fragment_ms', 'openinference.project.name', 'service.name']);
-
 test('la exportación manual a Phoenix aísla la proyección y no altera la evidencia', { timeout: 420000 }, async t => {
   const instance = await fixture(t, { simulation: true, modelCost: { input: 1, output: 2 },
     config: { secrets: ['synthetic-secret-42'] } });
@@ -1521,19 +1511,6 @@ test('la exportación manual a Phoenix aísla la proyección y no altera la evid
   const app = await startApp({ configPath: plain.configPath, phoenix: { baseURL: receiver.baseURL,
     syntheticProviders: ['synthetic'], labels: { providers: ['synthetic'], models: ['synthetic/synthetic'] } } });
   t.after(() => app.close());
-
-  const held = await createExecution(app, 'phoenix-54-held', 'SYNTHETIC_HELD_ADMISSION');
-  assert.equal(held.status, 201);
-  await eventually(async () => (await executionDetail(app, held.body.execution.id))
-    .body.execution.sessionID !== null, 'held execution did not confirm its root session');
-  const beforeClosureExport = await appFetch(app,
-    `/api/executions/${held.body.execution.id}/phoenix/export`, { method: 'POST' });
-  assert.equal(beforeClosureExport.status, 409);
-  assert.equal(beforeClosureExport.body.error, 'execution-not-closed');
-  const beforeClosureState = await appFetch(app, `/api/executions/${held.body.execution.id}/phoenix`);
-  assert.equal(beforeClosureState.status, 200);
-  assert.equal(beforeClosureState.body.closed, false);
-  assert.equal(beforeClosureState.body.trace, null);
 
   const journalBefore = JSON.stringify(await records(instance.captureDirectory));
   const trafficBefore = instance.simulationLog().split('\n').filter(Boolean).length;
@@ -1616,4 +1593,17 @@ test('la exportación manual a Phoenix aísla la proyección y no altera la evid
     'Encargo sintético de Phoenix. SYNTHETIC_USAGE_A clave [REDACTED].');
   assert.equal(JSON.stringify(await records(instance.captureDirectory)), journalBefore,
     'a broken export altered the capture journal');
+
+  const held = await createExecution(app, 'phoenix-54-held', 'SYNTHETIC_HELD_ADMISSION');
+  assert.equal(held.status, 201);
+  await eventually(async () => (await executionDetail(app, held.body.execution.id))
+    .body.execution.sessionID !== null, 'held execution did not confirm its root session');
+  const beforeClosureExport = await appFetch(app,
+    `/api/executions/${held.body.execution.id}/phoenix/export`, { method: 'POST' });
+  assert.equal(beforeClosureExport.status, 409);
+  assert.equal(beforeClosureExport.body.error, 'execution-not-closed');
+  const beforeClosureState = await appFetch(app, `/api/executions/${held.body.execution.id}/phoenix`);
+  assert.equal(beforeClosureState.status, 200);
+  assert.equal(beforeClosureState.body.closed, false);
+  assert.equal(beforeClosureState.body.trace, null);
 });

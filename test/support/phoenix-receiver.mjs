@@ -1,6 +1,38 @@
 import http from 'node:http';
 import { once } from 'node:events';
 
+export const PHOENIX_SPAN_NAMES = new Set(['execution', 'session', 'model-step']);
+
+export const PHOENIX_ALLOWED_ATTRIBUTES = new Set([
+  'openinference.span.kind',
+  'evagentic.action',
+  'evagentic.status',
+  'evagentic.dispatch',
+  'evagentic.capture_gap_rows',
+  'evagentic.orphaned_references',
+  'evagentic.incomplete_sessions_omitted',
+  'evagentic.incomplete_intervals_omitted',
+  'evagentic.relation',
+  'evagentic.phase',
+  'evagentic.tools_observed',
+  'evagentic.skills_observed',
+  'evagentic.steps_without_valid_interval',
+  'evagentic.outcome',
+  'evagentic.finish',
+  'llm.model_name',
+  'evagentic.provider',
+  'llm.token_count.prompt',
+  'llm.token_count.completion',
+  'evagentic.tokens_basis',
+  'evagentic.tokens_source',
+  'evagentic.opencode_cost_estimate_usd',
+  'evagentic.cost_basis',
+  'evagentic.cost_source',
+  'evagentic.time_to_first_fragment_ms',
+  'openinference.project.name',
+  'service.name',
+]);
+
 const readVarint = (buffer, offset) => {
   let result = 0n;
   let shift = 0n;

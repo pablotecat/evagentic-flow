@@ -7,12 +7,23 @@ import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { PHOENIX_PROJECT_NAME, createPhoenix, phoenixTraceID } from '../webapp/phoenix.mjs';
 import { eventually, fixture } from './support/instance.mjs';
+import { PHOENIX_ALLOWED_ATTRIBUTES, PHOENIX_SPAN_NAMES } from './support/phoenix-receiver.mjs';
 import { appFetch, createExecution, executionDetail, launchWebapp } from './support/webapp.mjs';
 
 const RAW_PHOENIX_URL = process.env.EVAGENTIC_PHOENIX_REAL_URL?.trim() ?? '';
 const SKIP_REASON = 'set EVAGENTIC_PHOENIX_REAL_URL=http://127.0.0.1:<port> to run against a real local Phoenix instance';
+const EXPECTED_PROJECT_NAME = 'Flujo en Proyecto';
+const EXPECTED_SPAN_KINDS = { execution: 'CHAIN', session: 'CHAIN', 'model-step': 'LLM' };
+const LOOPBACK_HTTP_URL = /^http:\/\/127\.0\.0\.1(?::(\d+))?$/;
+
+const parseLoopbackPhoenix = raw => {
+  const match = LOOPBACK_HTTP_URL.exec(raw);
+  assert.ok(match, 'EVAGENTIC_PHOENIX_REAL_URL must target http://127.0.0.1[:port] without a path');
+  const port = match[1] !== undefined ? Number(match[1]) : 80;
+  assert.ok(Number.isInteger(port) && port >= 1 && port <= 65535, 'EVAGENTIC_PHOENIX_REAL_URL port out of range');
+  return { baseURL: raw, port };
+};
 
 const INSPECT_TRACE_QUERY = [
   'query InspectPhoenixTrace($projectName: String!, $traceId: ID!) {',
@@ -114,7 +125,7 @@ const postLoopbackJson = (phoenix, path, payload) => new Promise((resolve, rejec
 const queryPhoenixTrace = async (phoenix, traceID) => {
   const response = await postLoopbackJson(phoenix, '/graphql', {
     query: INSPECT_TRACE_QUERY,
-    variables: { projectName: PHOENIX_PROJECT_NAME, traceId: traceID },
+    variables: { projectName: EXPECTED_PROJECT_NAME, traceId: traceID },
   });
   assert.equal(response.status, 200, `Phoenix GraphQL returned HTTP ${response.status}`);
   const parsed = JSON.parse(response.text);
@@ -122,16 +133,20 @@ const queryPhoenixTrace = async (phoenix, traceID) => {
     'Phoenix GraphQL returned errors while inspecting the exported trace');
   const edges = parsed?.data?.projects?.edges;
   assert.ok(Array.isArray(edges), 'Phoenix GraphQL response did not include projects.edges');
-  const projectEdge = edges.find(edge => edge?.node?.name === PHOENIX_PROJECT_NAME);
+  const projectEdge = edges.find(edge => edge?.node?.name === EXPECTED_PROJECT_NAME);
   assert.ok(projectEdge, 'Phoenix project node was not found');
+  assert.ok(typeof projectEdge.node.id === 'string' && projectEdge.node.id.length > 0,
+    'Phoenix project node did not include a GlobalID');
   const trace = projectEdge.node.trace;
   assert.ok(trace && typeof trace.traceId === 'string', 'Phoenix trace was not found in the expected project');
+  assert.ok(typeof trace.id === 'string' && trace.id.length > 0,
+    'Phoenix trace node did not include a GlobalID');
   assert.equal(trace.traceId.toLowerCase(), traceID.toLowerCase());
   const spanEdges = trace?.spans?.edges;
   assert.ok(Array.isArray(spanEdges), 'Phoenix trace did not return spans.edges');
   return {
-    projectGlobalID: projectEdge.node.id ?? null,
-    traceGlobalID: trace.id ?? null,
+    projectGlobalID: projectEdge.node.id,
+    traceGlobalID: trace.id,
     traceID: trace.traceId,
     spans: spanEdges.map(edge => ({
       spanId: edge.node.spanId,
@@ -150,15 +165,82 @@ const assertNoForbiddenValues = (serialized, forbidden, scope) => {
   }
 };
 
-const awaitStatus = (page, fragment, timeout = 180000) =>
-  page.waitForFunction(value =>
-    document.querySelector('main [data-execution-status]')?.textContent?.includes(value) ?? false,
-  fragment, { timeout });
+const awaitTerminalStatus = async (page, expectedStatus, expectedLabel, timeout = 180000) => {
+  const handle = await page.waitForFunction(() => {
+    const badge = document.querySelector('main [data-execution-status]');
+    const status = badge?.getAttribute('data-execution-status') ?? '';
+    if (status === 'succeeded' || status === 'failed' || status === 'interrupted') {
+      return { status, label: badge.textContent?.trim() ?? '' };
+    }
+    return null;
+  }, null, { timeout });
+  const observed = await handle.jsonValue();
+  assert.equal(observed.status, expectedStatus);
+  assert.equal(observed.label, expectedLabel);
+};
+
+const decodeSegment = segment => {
+  try { return decodeURIComponent(segment); }
+  catch { return segment; }
+};
+
+const isExactTraceIdentifier = (value, traceGlobalID, traceID) => typeof value === 'string'
+  && value.length > 0
+  && (value === traceGlobalID || value.toLowerCase() === traceID.toLowerCase());
+
+const assertResolvedPhoenixTraceURL = (urlText, { baseURL, projectGlobalID, traceGlobalID, traceID }) => {
+  const finalURL = new URL(urlText);
+  assert.equal(finalURL.origin, baseURL);
+  assert.ok(!finalURL.pathname.startsWith('/redirects/traces/'),
+    'Phoenix link stayed on the pre-redirect route');
+  const segments = finalURL.pathname.split('/').filter(Boolean).map(decodeSegment);
+  const projectIndex = segments.indexOf('projects');
+  assert.ok(projectIndex !== -1 && projectIndex + 1 < segments.length,
+    'Phoenix trace redirect did not resolve to a project route');
+  assert.equal(segments[projectIndex + 1], projectGlobalID,
+    'Phoenix trace redirect resolved to a different project');
+  const tracesIndex = segments.indexOf('traces', projectIndex + 2);
+  const pathTrace = tracesIndex !== -1 ? segments[tracesIndex + 1] : null;
+  const queryTraces = [...finalURL.searchParams.values()];
+  const hasExactTrace = isExactTraceIdentifier(pathTrace, traceGlobalID, traceID)
+    || queryTraces.some(value => isExactTraceIdentifier(value, traceGlobalID, traceID));
+  assert.ok(hasExactTrace, 'Phoenix trace redirect did not resolve to the exact trace identifier');
+};
+
+const isValidInterval = row => typeof row.startedAt === 'number' && Number.isFinite(row.startedAt)
+  && row.startedAt > 0 && typeof row.endedAt === 'number' && Number.isFinite(row.endedAt)
+  && row.endedAt >= row.startedAt;
+
+const matchesReaderStep = (span, readerStep) => {
+  const attrs = span.attributes;
+  if (attrs['evagentic.action'] !== 'model-step') return false;
+  if (attrs['evagentic.outcome'] !== (readerStep.outcome ?? 'not-observed')) return false;
+  const model = readerStep.model?.status !== 'unknown' ? readerStep.model?.value : null;
+  if (model) {
+    if (attrs['llm.model_name'] !== `${model.providerID}/${model.id}`) return false;
+    if (attrs['evagentic.provider'] !== model.providerID) return false;
+  }
+  if (readerStep.tokens?.status !== 'unknown' && readerStep.tokens?.value) {
+    if (attrs['llm.token_count.prompt'] !== Math.trunc(readerStep.tokens.value.input)) return false;
+    if (attrs['llm.token_count.completion'] !== Math.trunc(readerStep.tokens.value.output)) return false;
+    if (attrs['evagentic.tokens_basis'] !== 'runtime-normalized-unverified') return false;
+    if (attrs['evagentic.tokens_source'] !== readerStep.tokens.source) return false;
+  }
+  if (readerStep.costUSD?.status !== 'unknown' && typeof readerStep.costUSD?.value === 'number') {
+    const exportedCost = attrs['evagentic.opencode_cost_estimate_usd'];
+    if (typeof exportedCost !== 'number' || Math.abs(exportedCost - readerStep.costUSD.value) >= 1e-9) {
+      return false;
+    }
+    if (attrs['evagentic.cost_basis'] !== 'runtime-estimate-not-invoice') return false;
+    if (attrs['evagentic.cost_source'] !== readerStep.costUSD.source) return false;
+  }
+  return true;
+};
 
 test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, modelo/consumo y diario intacto',
   { skip: !RAW_PHOENIX_URL ? SKIP_REASON : false, timeout: 420000 }, async t => {
     const phoenixOptions = SYNTHETIC_PHOENIX_OPTIONS(RAW_PHOENIX_URL);
-    const phoenix = createPhoenix(phoenixOptions);
+    const phoenix = parseLoopbackPhoenix(RAW_PHOENIX_URL);
     const instance = await fixture(t, { simulation: true, modelCost: { input: 1, output: 2 },
       config: { secrets: ['synthetic-secret-42'] } });
     const { app } = await launchWebapp(t, instance, { phoenix: phoenixOptions });
@@ -173,7 +255,7 @@ test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, mod
     await page.getByLabel('Encargo', { exact: true }).fill(
       'Encargo sintético de Phoenix real. SYNTHETIC_USAGE_A clave synthetic-secret-42.');
     await page.getByRole('button', { name: 'Enviar' }).click();
-    await awaitStatus(page, 'Completada');
+    await awaitTerminalStatus(page, 'succeeded', 'Finalizada');
 
     const executionMatch = page.url().match(/#\/executions\/([^/]+)/);
     assert.ok(executionMatch, 'webapp did not navigate to the execution detail route');
@@ -200,38 +282,48 @@ test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, mod
     await sendButton.click();
     const link = page.getByRole('link', { name: 'Ver en Phoenix' });
     await link.waitFor({ timeout: 30000 });
-    const expectedTraceID = phoenixTraceID(executionId);
+    const afterState = await appFetch(app, `/api/executions/${executionId}/phoenix`);
+    assert.equal(afterState.status, 200);
+    assert.equal(afterState.body.query, 'verified');
+    const expectedTraceID = afterState.body.trace?.traceID;
+    assert.match(expectedTraceID ?? '', /^[0-9a-f]{32}$/);
     const expectedViewerURL = `${phoenix.baseURL}/redirects/traces/${expectedTraceID}`;
+    assert.equal(afterState.body.trace.viewerURL, expectedViewerURL);
     assert.equal(await link.getAttribute('target'), '_blank');
     assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
     assert.equal(await link.getAttribute('data-phoenix-trace'), expectedTraceID);
     assert.equal(await link.getAttribute('href'), expectedViewerURL);
 
     const readerMetrics = inspectMetrics(instance, rootSessionID);
-    const readerStep = readerMetrics.find(row => row.type === 'diagnostic.model-step'
-      && row.tokens?.status !== 'unknown' && row.costUSD?.status !== 'unknown');
-    assert.ok(readerStep, 'independent reader did not observe model-step consumption metrics');
+    const emittedReaderSteps = readerMetrics.filter(row => row.type === 'diagnostic.model-step' && isValidInterval(row));
+    assert.ok(emittedReaderSteps.length >= 1, 'independent reader did not observe any emitted model-step');
+    assert.ok(emittedReaderSteps.some(row => row.tokens?.status !== 'unknown' && row.costUSD?.status !== 'unknown'),
+      'independent reader did not observe model-step consumption metrics');
 
     const inspected = await queryPhoenixTrace(phoenix, expectedTraceID);
-    assert.ok(inspected.spans.some(span => span.name === 'execution'));
+    for (const span of inspected.spans) {
+      assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected Phoenix span name ${span.name}`);
+      assert.equal(span.spanKind, EXPECTED_SPAN_KINDS[span.name], `unexpected Phoenix spanKind for ${span.name}`);
+      for (const key of Object.keys(span.attributes)) {
+        assert.notEqual(key, 'llm.token_count.total',
+          'Phoenix span attributes unexpectedly included llm.token_count.total');
+        assert.ok(!key.startsWith('llm.cost.'),
+          `Phoenix span attributes unexpectedly included provider cost attribute ${key}`);
+        assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(key), `unexpected Phoenix span attribute ${key}`);
+      }
+    }
+    assert.equal(inspected.spans.filter(span => span.name === 'execution').length, 1);
     assert.ok(inspected.spans.some(span => span.name === 'session'));
     const modelSpans = inspected.spans.filter(span => span.name === 'model-step');
-    assert.ok(modelSpans.length >= 1, 'Phoenix trace did not contain any model-step span');
-    const matchedStep = modelSpans.find(span => span.attributes['llm.model_name'] === 'synthetic/synthetic');
-    assert.ok(matchedStep, 'Phoenix model-step span did not preserve llm.model_name');
-    assert.equal(matchedStep.attributes['evagentic.provider'], 'synthetic');
-    assert.equal(matchedStep.attributes['llm.token_count.prompt'], readerStep.tokens.value.input);
-    assert.equal(matchedStep.attributes['llm.token_count.completion'], readerStep.tokens.value.output);
-    assert.equal(matchedStep.attributes['evagentic.tokens_basis'], 'runtime-normalized-unverified');
-    assert.ok(['opencode.event.session.step.ended.tokens', 'opencode.event.session.step.failed.tokens']
-      .includes(matchedStep.attributes['evagentic.tokens_source']));
-    const exportedCost = matchedStep.attributes['evagentic.opencode_cost_estimate_usd'];
-    assert.equal(typeof exportedCost, 'number');
-    assert.ok(Math.abs(exportedCost - readerStep.costUSD.value) < 1e-9,
-      'Phoenix opencode cost estimate did not match the independent reader');
-    assert.equal(matchedStep.attributes['evagentic.cost_basis'], 'runtime-estimate-not-invoice');
-    assert.ok(['opencode.event.session.step.ended.cost', 'opencode.event.session.step.failed.cost']
-      .includes(matchedStep.attributes['evagentic.cost_source']));
+    assert.equal(modelSpans.length, emittedReaderSteps.length,
+      'Phoenix model-step count did not match emitted reader steps');
+    const remainingModelSpans = [...modelSpans];
+    for (const readerStep of emittedReaderSteps) {
+      const matchIndex = remainingModelSpans.findIndex(span => matchesReaderStep(span, readerStep));
+      assert.ok(matchIndex !== -1, 'Phoenix model-step spans did not match an emitted reader step');
+      remainingModelSpans.splice(matchIndex, 1);
+    }
+    assert.equal(remainingModelSpans.length, 0);
 
     const forbidden = [
       ['synthetic secret', 'synthetic-secret-42'],
@@ -247,18 +339,14 @@ test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, mod
     const [popup] = await Promise.all([context.waitForEvent('page'), link.click()]);
     t.after(() => popup.close().catch(() => {}));
     await popup.waitForLoadState('domcontentloaded');
-    await popup.waitForFunction(() => !window.location.pathname.startsWith('/redirects/traces/'), null,
-      { timeout: 30000 });
-    const finalURL = new URL(popup.url());
-    assert.equal(finalURL.origin, phoenix.baseURL);
-    assert.ok(finalURL.pathname !== '/' && finalURL.pathname !== '/projects' && finalURL.pathname !== '/projects/',
-      'Phoenix link opened a landing page instead of the trace view');
-    assert.ok(finalURL.pathname.includes('/projects/'), 'Phoenix trace redirect did not resolve to a project route');
-    const targetsExactTrace = finalURL.href.includes(expectedTraceID)
-      || (inspected.traceGlobalID !== null && (finalURL.href.includes(inspected.traceGlobalID)
-        || finalURL.href.includes(encodeURIComponent(inspected.traceGlobalID))))
-      || finalURL.pathname.includes('/traces/');
-    assert.ok(targetsExactTrace, 'Phoenix trace redirect did not target the exact trace');
+    await popup.waitForURL(url => url.origin === phoenix.baseURL
+      && !url.pathname.startsWith('/redirects/traces/'), { timeout: 30000 });
+    assertResolvedPhoenixTraceURL(popup.url(), {
+      baseURL: phoenix.baseURL,
+      projectGlobalID: inspected.projectGlobalID,
+      traceGlobalID: inspected.traceGlobalID,
+      traceID: expectedTraceID,
+    });
 
     await popup.waitForFunction(() => {
       const text = document.body?.innerText ?? '';
@@ -301,6 +389,7 @@ test('Phoenix real: fallo visible con destino loopback apagado sin alterar evide
     t.after(() => browser.close());
     const page = await browser.newPage();
     await page.goto(`${app.url}/#/executions/${encodeURIComponent(executionId)}/conversation`);
+    await awaitTerminalStatus(page, 'succeeded', 'Finalizada', 30000);
     const sendButton = page.getByRole('button', { name: 'Enviar a Phoenix' });
     await sendButton.waitFor({ timeout: 30000 });
     assert.equal(await page.getByRole('link', { name: 'Ver en Phoenix' }).count(), 0);
@@ -309,6 +398,7 @@ test('Phoenix real: fallo visible con destino loopback apagado sin alterar evide
     const errorNotice = page.locator('[data-phoenix-error="phoenix-unreachable"]');
     await errorNotice.waitFor({ timeout: 30000 });
     assert.ok((await errorNotice.innerText()).includes('Phoenix local no está accesible'));
+    await awaitTerminalStatus(page, 'succeeded', 'Finalizada', 30000);
     assert.equal(await page.getByRole('link', { name: 'Ver en Phoenix' }).count(), 0);
     await page.getByRole('tabpanel').waitFor();
     assert.ok((await page.getByRole('tabpanel').innerText())

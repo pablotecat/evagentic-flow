@@ -113,30 +113,47 @@ de los ADR 0005 y 0007: las conserva.
   `EVAGENTIC_PHOENIX_REAL_URL=http://127.0.0.1:<puerto>`, omitida por defecto en
   `npm test`): reutiliza Playwright, la webapp (habilitando Phoenix únicamente con el
   parámetro `phoenix` de `startApp` en el arnés, nunca por defecto), la instancia
-  OpenCode sintética aislada y el lector independiente (`scripts/inspect.mjs`). Comprueba
-  la aceptación real mínima: ejecución sintética con consumo desde la webapp, ausencia de
-  enlace antes del envío, envío manual, inspección por GraphQL y apertura de la traza
-  exacta en otra pestaña del visor Phoenix, contraste de modelo/consumo y procedencia
-  distinguible de la estimación de OpenCode, exclusión de señuelos y preservación del
-  diario sin relanzar; además de una prueba separada de fallo visible contra un puerto
-  loopback dedicado sin listener (sin detener un Phoenix gestionado externamente).
+  OpenCode sintética aislada, la lista independiente de nombres y atributos permitidos de
+  `test/support/phoenix-receiver.mjs` (sin acoplar las aserciones a `webapp/phoenix.mjs`)
+  y el lector independiente (`scripts/inspect.mjs`). Comprueba la aceptación real mínima
+  en dos capas claramente separadas:
+  - **Capa OTLP enviada** (acreditada offline en `test/phoenix.test.mjs` y
+    `test/webapp.test.mjs` mediante `test/support/phoenix-receiver.mjs`): verifica los
+    bytes OTLP/HTTP Protobuf realmente enviados al cable, la lista cerrada de nombres y
+    atributos permitidos, la ausencia de `llm.token_count.total` enviado, la ausencia de
+    atributos `llm.cost.*` y la exclusión de señuelos/secretos/identificadores crudos.
+  - **Capa observada en Phoenix real** (`test/phoenix-real.test.mjs`): ejecución sintética
+    con consumo desde la webapp (esperando el estado observado `succeeded` / etiqueta
+    `Finalizada`), ausencia de enlace antes del envío, envío manual, inspección por
+    GraphQL exigiendo sólo nombres/tipos/atributos admitidos y ausencia de
+    `llm.token_count.total` y `llm.cost.*` en atributos (distinguiendo lo realmente
+    enviado de cualquier total o resumen de coste derivado que Phoenix calcule aparte en
+    su propio modelo/vista), correspondencia paso a paso entre los `model-step` emitidos y
+    el lector independiente con la estimación de coste de OpenCode distinguible por base y
+    fuente, exclusión de señuelos, resolución en otra pestaña a la URL final del proyecto
+    y traza exactos (por GlobalID de GraphQL o `traceId` exacto, sin aceptar la ruta
+    previa a la redirección, listados ni otras trazas), y preservación del diario sin
+    relanzar; además de una prueba separada de fallo visible contra un puerto loopback
+    dedicado sin listener (sin detener un Phoenix gestionado externamente).
 
 ## Límites y estado de validación
 
 - **Decisión actualizada de entorno y validación pendiente (#54 sin dar por validada
   hasta ejecutar la prueba real):** el operador retiró la exigencia de bloqueo y
   monitorización de tráfico de red/DNS a nivel del sistema (#52 comentario `7359549183`,
-  #54 comentario `7359556010`) y autorizó preparar Arize Phoenix real (`22.1.0`) en un
-  entorno Python temporal local en `127.0.0.1`, sin instalación global ni servicio
-  compartido, con recursos externos desactivados y retención máxima de 24 horas (borrado
-  al concluir la prueba). No se certificará ausencia de intentos de red a nivel del host,
-  ni se autoriza enviar datos fuera de la máquina ni activar el piloto real: sólo datos
-  sintéticos de instancia dedicada, envío manual tras cierre acreditado, lista permitida
-  y señuelos excluidos. Las pruebas offline con `test/support/phoenix-receiver.mjs`
-  acreditan el contrato OTLP/HTTP Protobuf, la lista de campos/señuelos y GraphQL Relay
-  Connection; `test/phoenix-real.test.mjs` queda preparada pero **aún no ejecutada**, por
-  lo que este ADR **no afirma validación contra Phoenix real** hasta ejecutarla sobre la
-  instancia local confirmada y documentar lo observado.
+  #54 comentario `7359556010`) y autorizó preparar una instancia local de Arize Phoenix
+  real en un entorno Python temporal local en `127.0.0.1`, sin instalación global ni
+  servicio compartido, con recursos externos desactivados y retención máxima de 24 horas
+  (borrado al concluir la prueba). No se certificará ausencia de intentos de red a nivel
+  del host, ni se autoriza enviar datos fuera de la máquina ni activar el piloto real:
+  sólo datos sintéticos de instancia dedicada, envío manual tras cierre acreditado, lista
+  permitida y señuelos excluidos. Las pruebas offline con
+  `test/support/phoenix-receiver.mjs` acreditan la capa OTLP/HTTP Protobuf enviada, la
+  lista independiente de campos/señuelos, la ausencia de `llm.token_count.total` enviado y
+  GraphQL Relay Connection; `test/phoenix-real.test.mjs` cubre la capa recibida y el visor
+  de Phoenix real pero queda **aún no ejecutada**, por lo que este ADR **no afirma
+  validación contra Phoenix real** hasta ejecutarla sobre la instancia local confirmada y
+  documentar lo observado.
 - **Alcance del detalle de acciones por sesión (#55 separado):** este corte proyecta la
   traza mínima (envolvente de ejecución, sesiones con intervalo observado válido y pasos
   de modelo completos con listas resumidas de herramientas y skills permitidas). No cubre
