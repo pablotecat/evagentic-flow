@@ -316,6 +316,8 @@ export type ModelStep = {
   endedAt: number | null;
   elapsedMs: number | null;
   providerBodyMs: number | null;
+  firstFragmentAt: number | null;
+  firstFragmentMs: number | null;
   outcome: string;
   state: string | null;
   finish: string | null;

@@ -617,6 +617,36 @@ los omitidos/no reconocidos) queda
 secuencia comparable y tiempos no invertidos; en otro caso declara
 `provider-body-order-not-established`. Varios límites `streamed` no se colapsan
 por orden de archivo (`multiple-step-streams-not-collapsed`).
+`firstFragmentMs` mide desde el inicio observado del despacho hasta el primer
+fragmento de texto observado del mismo mensaje: el sobre del
+`session.text.delta` más antiguo por identidad completa proyecto+sesión+mensaje
+en el mismo `captureID` (mismo reloj respaldado que el despacho), sin contenido
+ni reloj local de escritura (`observedAt`). No son sustitutos el inicio de un
+bloque de texto (`session.text.started`), el fin del cuerpo del proveedor
+(`streamed`), la hora de escritura del diario ni el límite `session.text.ended`.
+Los `delta` son sobres efímeros omitidos (`status: 'omitted'`, `content: null`)
+y no exponen secuencia pública del agregado ni persisten el texto del fragmento,
+por lo que no es comprobable sin persistir si un `delta` concreto llevaba texto
+vacío. El orden se acredita conservadoramente exigiendo un único despacho medido
+en el mismo `captureID` y segmento de diario que el primer `delta` (sin cruzar
+`recorder.gap` ni `recorder.failed` de ese `captureID`, pues el verdadero primer
+fragmento pudo perderse), sin reintentos observados (incluso si falta un segundo
+despacho), sin múltiples límites `streamed` ni múltiples resultados, y con
+`sourceTime` no invertido respecto a `startedAt`. Si hay un límite `streamed` o
+terminal en el mismo `captureID`, se exige además su duración acreditada y que
+`firstFragment.sourceTime` no supere esa cota (los límites invertidos o sin
+orden acreditado no se saltan). Ante eventos de límite con medición omitida o no
+reconocida que muestren contradicción positiva (múltiples límites, secuencia
+previa al despacho o tiempo incompatible en el mismo `captureID`), tampoco se
+acredita; como límite documental, un límite omitido sin contradicción observable
+y las pérdidas no señaladas del stream quedan fuera de lo demostrable solo con
+el diario. Si los `delta` se reparten en varios `captureID` de relojes no comparables,
+no se selecciona arbitrariamente ninguno (`firstFragmentAt` y `firstFragmentMs`
+quedan en `null` conservando la evidencia y `first-fragment-order-not-established`).
+En el resto de casos no atribuibles, `firstFragmentMs` queda en `null`
+(`first-fragment-order-not-established`) y `firstFragmentAt` conserva el momento
+observado del fragmento; sin ningún `delta` de esa identidad, declara
+`first-fragment-not-observed`. No es TTFT ni tiempo hasta el renderizado.
 En herramientas va de `called` al terminal; en ejecución y espera usa sus
 eventos públicos. Son **intervalos transcurridos**, no tiempo de CPU, trabajo
 exclusivo ni intervalos a sumar: pueden solaparse e incluir esperas.

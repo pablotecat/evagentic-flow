@@ -39,6 +39,12 @@ export function TraceToolsView({ trace }: Props) {
   const attempts = trace.tools.attempts ?? [];
   const attemptKeys = uniqueKeys(attempts, attemptBaseKey);
   const needle = nameFilter.trim().toLowerCase();
+  const outcomeTotals = attempts.reduce<Record<string, number>>((totals, attempt) => {
+    const key = attempt.outcome ?? 'not-observed';
+    totals[key] = (totals[key] ?? 0) + 1;
+    return totals;
+  }, {});
+  const outcomeTotal = (outcome: string): number => outcomeTotals[outcome] ?? 0;
   const filtered = attempts
     .map((attempt, index) => ({ key: attemptKeys[index], attempt }))
     .filter(({ attempt }) => {
@@ -64,6 +70,14 @@ export function TraceToolsView({ trace }: Props) {
         Cada fila es una llamada individual con el orden exacto de la evidencia: una llamada sin desenlace observado
         permanece desconocida y no acredita fallo, éxito ni consumo cero.
       </p>
+      {attempts.length > 0 && (
+        <p className={noticeClass} data-attempt-outcomes>
+          Desenlaces de los intentos del alcance: {outcomeTotal('success')} con éxito observado ·{' '}
+          {outcomeTotal('error')} con error observado · {outcomeTotal('not-observed')} sin desenlace observado.
+          No se publica una tasa de fallos: los {outcomeTotal('not-observed')} intentos sin desenlace quedan fuera
+          de cualquier denominador y un fallo recuperado no se agrupa con su reintento posterior.
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <input
           type="search"

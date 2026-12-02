@@ -49,6 +49,14 @@ test('las métricas concurrentes conservan mensaje, fuente y alcance sin reparti
       assert.equal(step.outcome, 'ended');
       assert.ok(step.elapsedMs >= 0);
       assert.ok(step.providerBodyMs >= 0);
+      const hasFragment = evidence
+        .some(row => row.messageID === step.messageID && row.type === 'session.text.delta');
+      assert.ok(hasFragment, 'the synthetic streaming scenario must produce at least one text delta');
+      assert.equal(step.firstFragmentAt !== null, hasFragment,
+        'the first fragment is observed exactly when a delta of that message exists');
+      assert.ok(step.firstFragmentMs >= 0, 'first fragment observed after the measured dispatch start');
+      assert.ok(step.firstFragmentMs <= step.providerBodyMs,
+        'the first fragment is observed at or before the end of the provider body');
       assert.equal(step.skillConsumption, null);
       assert.ok(evidence.some(row => row.messageID === step.messageID && row.measurement?.tokens?.input === input));
     }
@@ -83,6 +91,15 @@ test('los reintentos y fallos recuperados retienen evidencia y consumo desconoci
     assert.ok(recovered.dispatches.length > 1);
     assert.equal(recovered.startedAt, recovered.dispatches[0].startedAt);
     assert.equal(recovered.providerBodyMs, null);
+    const recoveredDeltas = (await records(instance.captureDirectory))
+      .filter(row => row.type === 'session.text.delta' && row.messageID === recovered.messageID);
+    assert.equal(recoveredDeltas.length > 0, recovered.firstFragmentAt !== null,
+      'the fragment of the message is observed exactly when its deltas were persisted');
+    if (recoveredDeltas.length) {
+      assert.equal(recovered.firstFragmentMs, null,
+        'a fragment observed between several dispatches does not attribute an unambiguous interval');
+      assert.ok(recovered.omissions.includes('first-fragment-order-not-established'));
+    }
     assert.ok(recovered.dispatches.every(row => row.tokens === null && row.costUSD === null));
     const tools = report.filter(row => row.type === 'diagnostic.tool-attempt');
     assert.deepEqual(tools.map(row => row.outcome), ['error', 'success']);

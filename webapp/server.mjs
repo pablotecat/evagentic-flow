@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createEngine } from './engine.mjs';
 import { commandMetadata, createStore, isTerminal } from './store.mjs';
-import { latestLifecycle, readRows, readSession, readTrace, readDeliverables } from './evidence.mjs';
+import { latestLifecycle, readRows, readSession, readTrace, readTreeToolAttempts, readDeliverables } from './evidence.mjs';
 import { createEvaluationReader } from './evaluation.mjs';
 import { createPhoenix, phoenixEligibility, projectPhoenixTrace, projectionSpanIDs,
   sendPhoenixTrace, verifyPhoenixTrace, phoenixViewerURL } from './phoenix.mjs';
@@ -709,6 +709,25 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       await reconcile(execution);
       return json(response, 200, { stop: { requested: true, requestedAt, sessions } });
     }
+    async function loadPhoenixProjection(execution, { checkEligibility = false } = {}) {
+      if (!execution.sessionID) return { ok: false, status: 503, error: 'evidence-unavailable' };
+      const evidence = await readSession(config.captureDirectory, execution.sessionID);
+      if (!evidence.ok || evidence.recorderFailed) {
+        return { ok: false, status: 503, error: 'evidence-unavailable' };
+      }
+      const trace = await readTrace(config.captureDirectory, execution.sessionID, null);
+      if (!trace.ok) return { ok: false, status: 503, error: 'evidence-unavailable' };
+      const treeTools = await readTreeToolAttempts(config.captureDirectory, execution.sessionID);
+      if (!treeTools.ok) return { ok: false, status: 503, error: 'evidence-unavailable' };
+      if (checkEligibility && !phoenixEligibility(phoenixExporter, trace, execution).ok) {
+        return { ok: false, status: 422, error: 'execution-not-synthetic' };
+      }
+      const projection = projectPhoenixTrace({
+        execution, evidence, trace, toolAttempts: treeTools.attempts, phoenix: phoenixExporter,
+      });
+      if (!projection.ok) return { ok: false, status: 503, error: 'evidence-unavailable' };
+      return { ok: true, projection };
+    }
     const phoenixExport = url.pathname.match(/^\/api\/executions\/([^/]+)\/phoenix\/export$/);
     if (phoenixExport && request.method === 'POST') {
       const execution = store.byId(phoenixExport[1]);
@@ -718,19 +737,9 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       if (!isTerminal(execution) || execution.finishedAt === null) {
         return json(response, 409, { error: 'execution-not-closed' });
       }
-      if (!execution.sessionID) return json(response, 503, { error: 'evidence-unavailable' });
-      const evidence = await readSession(config.captureDirectory, execution.sessionID);
-      if (!evidence.ok || evidence.recorderFailed) {
-        return json(response, 503, { error: 'evidence-unavailable' });
-      }
-      const trace = await readTrace(config.captureDirectory, execution.sessionID, null);
-      if (!trace.ok) return json(response, 503, { error: 'evidence-unavailable' });
-      if (!phoenixEligibility(phoenixExporter, trace, execution).ok) {
-        return json(response, 422, { error: 'execution-not-synthetic' });
-      }
-      const projection = projectPhoenixTrace({ execution, evidence, trace, phoenix: phoenixExporter });
-      if (!projection.ok) return json(response, 503, { error: 'evidence-unavailable' });
-      const sent = await sendPhoenixTrace(phoenixExporter, projection);
+      const loaded = await loadPhoenixProjection(execution, { checkEligibility: true });
+      if (!loaded.ok) return json(response, loaded.status, { error: loaded.error });
+      const sent = await sendPhoenixTrace(phoenixExporter, loaded.projection);
       if (!sent.ok) return json(response, 502, { error: 'export-unconfirmed', reason: sent.reason });
       return json(response, 200, { phoenix: { traceID: sent.traceID,
         viewerURL: sent.viewerURL, delivery: sent.delivery,
@@ -745,23 +754,12 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       if (!isTerminal(execution) || execution.finishedAt === null) {
         return json(response, 200, { enabled: true, closed: false, trace: null });
       }
-      if (!execution.sessionID) {
+      const loaded = await loadPhoenixProjection(execution);
+      if (!loaded.ok) {
         return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
       }
-      const evidence = await readSession(config.captureDirectory, execution.sessionID);
-      if (!evidence.ok || evidence.recorderFailed) {
-        return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
-      }
-      const trace = await readTrace(config.captureDirectory, execution.sessionID, null);
-      if (!trace.ok) {
-        return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
-      }
-      const projection = projectPhoenixTrace({ execution, evidence, trace, phoenix: phoenixExporter });
-      if (!projection.ok) {
-        return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
-      }
-      const traceID = projection.traceID;
-      const query = await verifyPhoenixTrace(phoenixExporter, traceID, projectionSpanIDs(projection));
+      const traceID = loaded.projection.traceID;
+      const query = await verifyPhoenixTrace(phoenixExporter, traceID, projectionSpanIDs(loaded.projection));
       return json(response, 200, query.ok
         ? { enabled: true, closed: true, query: 'verified',
           trace: { traceID, viewerURL: phoenixViewerURL(phoenixExporter, traceID) } }

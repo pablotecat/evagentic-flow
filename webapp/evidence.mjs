@@ -321,6 +321,25 @@ export async function readTrace(captureDirectory, rootSessionID, requestedSessio
   };
 }
 
+export async function readTreeToolAttempts(captureDirectory, rootSessionID) {
+  const read = await readMode(captureDirectory, rootSessionID, '--metrics');
+  if (!read.ok) return { ok: false, reason: read.reason };
+  return {
+    ok: true,
+    attempts: read.rows
+      .filter(row => row.type === 'diagnostic.tool-attempt')
+      .map(row => ({
+        sessionID: row.sessionID ?? null,
+        messageID: row.messageID ?? null,
+        callID: row.callID ?? null,
+        toolName: row.toolName ?? null,
+        outcome: row.outcome ?? 'not-observed',
+        calledAt: row.calledAt ?? null,
+        endedAt: row.endedAt ?? null,
+      })),
+  };
+}
+
 export async function readDeliverables(captureDirectory, rootSessionID, requestedSessionID = null) {
   const selection = await resolveSelection(captureDirectory, rootSessionID, requestedSessionID);
   if (!selection.ok) return selection;
