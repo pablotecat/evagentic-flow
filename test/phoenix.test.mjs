@@ -11,6 +11,8 @@ import { PHOENIX_PROJECT_NAME, createPhoenix, encodeOtlpTraceRequest, phoenixTra
 import { PHOENIX_ALLOWED_ATTRIBUTES, PHOENIX_SPAN_NAMES, decodeOtlpTraceRequest,
   startPhoenixReceiver } from './support/phoenix-receiver.mjs';
 import { startPhoenixForwardProxy } from './support/phoenix-proxy.mjs';
+import { assertProjectHasZeroTraces, expectedPhoenixTraceID, queryPhoenixTrace,
+  runRestartObservingDowntime } from './support/phoenix-retry-harness.mjs';
 
 const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
   ? join(process.env.LOCALAPPDATA, 'Temp/opencode') : tmpdir());
@@ -765,4 +767,178 @@ test('el proxy de reenvío valida el puerto loopback y filtra cabeceras hop-by-h
   assert.equal(response.headers['x-custom-hop'], undefined);
   assert.equal(response.headers['proxy-authenticate'], undefined);
   assert.notEqual(response.headers['keep-alive'], 'timeout=99');
+});
+
+test('el arnés de reenvío calcula el traceID opaco, comprueba cero trazas contra la lista REST y exige coincidencia en acreditación', async t => {
+  const expectedID = expectedPhoenixTraceID(execution.id);
+  assert.equal(expectedID, phoenixTraceID(execution.id));
+  assert.match(expectedID, /^[0-9a-f]{32}$/);
+
+  let listStatus = 404;
+  let listBody = { detail: 'Project not found' };
+  let graphqlTraceCount = 1;
+  let deleteCalls = 0;
+
+  const mock = await startRawReceiver(t, (request, response) => {
+    if (request.method === 'DELETE') {
+      deleteCalls++;
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+    if (request.method === 'GET' && request.url.startsWith('/v1/projects/')) {
+      response.writeHead(listStatus, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(listBody));
+      return;
+    }
+    if (request.method === 'POST' && request.url === '/graphql') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        data: {
+          projects: {
+            edges: [{
+              node: {
+                id: 'UHJvamVjdDox',
+                name: PHOENIX_PROJECT_NAME,
+                traceCount: graphqlTraceCount,
+                trace: {
+                  id: 'VHJhY2U6MQ==',
+                  traceId: expectedID,
+                  numSpans: 1,
+                  spans: {
+                    pageInfo: { hasNextPage: false },
+                    edges: [{
+                      node: {
+                        spanId: '0123456789abcdef',
+                        parentId: null,
+                        name: 'execution',
+                        spanKind: 'CHAIN',
+                        tokenCountPrompt: 0,
+                        tokenCountCompletion: 0,
+                        cumulativeTokenCountPrompt: 0,
+                        cumulativeTokenCountCompletion: 0,
+                        attributes: '{}',
+                      },
+                    }],
+                  },
+                },
+              },
+            }],
+          },
+        },
+      }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  const phoenixTarget = { baseURL: mock.baseURL, port: Number(new URL(mock.baseURL).port) };
+
+  await assertProjectHasZeroTraces(phoenixTarget, PHOENIX_PROJECT_NAME, 'project missing');
+
+  listStatus = 200;
+  listBody = { data: [], next_cursor: null };
+  graphqlTraceCount = 1;
+  await assertProjectHasZeroTraces(phoenixTarget, PHOENIX_PROJECT_NAME, 'stale traceCount=1 after delete');
+
+  listBody = { data: [{ trace_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }], next_cursor: null };
+  graphqlTraceCount = 0;
+  await assert.rejects(
+    assertProjectHasZeroTraces(phoenixTarget, PHOENIX_PROJECT_NAME, 'stale traceCount=0 hides foreign trace'),
+    /stale traceCount=0 hides foreign trace/,
+  );
+  assert.equal(deleteCalls, 0);
+
+  graphqlTraceCount = 1;
+  listBody = { data: [{ trace_id: expectedID }], next_cursor: null };
+  const inspected = await queryPhoenixTrace(phoenixTarget, PHOENIX_PROJECT_NAME, expectedID);
+  assert.equal(inspected.traceID, expectedID);
+  assert.equal(inspected.traceCount, 1);
+
+  listBody = { data: [{ trace_id: expectedID }, { trace_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }], next_cursor: null };
+  await assert.rejects(
+    queryPhoenixTrace(phoenixTarget, PHOENIX_PROJECT_NAME, expectedID),
+    /exactly 1 trace/i,
+  );
+});
+
+test('runRestartObservingDowntime detiene probeLoop ante timeout, fallo y no-op, y no espera pipes heredados', { timeout: 15000 }, async t => {
+  let graphqlStatus = 200;
+  let probes = 0;
+  const mock = await startRawReceiver(t, (request, response) => {
+    if (request.url === '/graphql') {
+      probes++;
+      response.writeHead(graphqlStatus, { 'content-type': 'application/json' });
+      response.end(graphqlStatus === 200 ? '{"data":{"projects":{"edges":[]}}}' : 'down');
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  const phoenixTarget = { baseURL: mock.baseURL, port: Number(new URL(mock.baseURL).port) };
+  const nodeBin = JSON.stringify(process.execPath);
+
+  await assert.rejects(
+    runRestartObservingDowntime(phoenixTarget, `${nodeBin} -e "setTimeout(() => process.exit(0), 2000)"`, {
+      timeoutMs: 150, drainMs: 100, probeIntervalMs: 20, probeTimeoutMs: 100,
+    }),
+    /timed out/,
+  );
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const probesAfterTimeout = probes;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(probes, probesAfterTimeout, 'probeLoop kept polling after restart timeout');
+
+  await assert.rejects(
+    runRestartObservingDowntime(phoenixTarget, `${nodeBin} -e "process.stderr.write('boom'); process.exit(1)"`, {
+      timeoutMs: 3000, drainMs: 100, probeIntervalMs: 20, probeTimeoutMs: 100,
+    }),
+    /code=1.*boom/s,
+  );
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const probesAfterFailure = probes;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(probes, probesAfterFailure, 'probeLoop kept polling after non-zero restart exit');
+
+  await assert.rejects(
+    runRestartObservingDowntime(phoenixTarget, `${nodeBin} -e "process.exit(0)"`, {
+      timeoutMs: 3000, drainMs: 100, probeIntervalMs: 20, probeTimeoutMs: 100,
+    }),
+    /never observed down/,
+  );
+
+  const root = await mkdtemp(join(temporary, 'phoenix-restart-'));
+  const pidFile = join(root, 'descendant.pid');
+  const scriptFile = join(root, 'restart-with-descendant.mjs');
+  const stopDescendant = async () => {
+    let pid;
+    try { pid = Number(await (await import('node:fs/promises')).readFile(pidFile, 'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    try { process.kill(pid, 'SIGKILL'); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  };
+  const watchdog = setTimeout(() => { stopDescendant().catch(() => {}); }, 7000);
+  t.after(async () => { clearTimeout(watchdog); await stopDescendant(); });
+  await writeFile(scriptFile, [
+    "import { spawn } from 'node:child_process';",
+    "import { writeFileSync } from 'node:fs';",
+    `const child = spawn(process.execPath, ['-e', 'process.send(process.pid); setInterval(() => {}, 1000);'], { detached: true, stdio: ['ignore', 1, 2, 'ipc'] });`,
+    'child.once("message", pid => {',
+    `  writeFileSync(${JSON.stringify(pidFile)}, String(pid));`,
+    '  child.disconnect();',
+    '  child.unref();',
+    '  setTimeout(() => process.exit(0), 120);',
+    '});',
+  ].join('\n'));
+
+  graphqlStatus = 503;
+  const started = Date.now();
+  await runRestartObservingDowntime(phoenixTarget, `${nodeBin} ${JSON.stringify(scriptFile)}`, {
+    timeoutMs: 5000, drainMs: 150, probeIntervalMs: 20, probeTimeoutMs: 100,
+  });
+  assert.ok(Date.now() - started < 2500, 'restart waited for descendant-owned pipes');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const probesAfterSuccess = probes;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(probes, probesAfterSuccess, 'probeLoop kept polling after restart completed');
 });

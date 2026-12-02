@@ -93,18 +93,24 @@ No cambia la proyección de detalle por acción (#55) ni el intervalo al primer 
   - **Integridad del diario byte a byte**: el arnés verifica el directorio de captura con
     SHA-256 sobre cada `.jsonl` (`hashCapture`), además del recuento de ejecuciones,
     desenlace y tráfico sintético.
-  - **Limpieza segura por traza**: antes de empezar exige `traceCount === 0` en el proyecto
-    sintético; registra `DELETE /v1/traces/{trace_identifier}` (contrato público de Phoenix
-    22.1.0, aceptando `204` o `404`) en `t.after` para ejecutarse incluso ante fallos, y al
-    terminar comprueba que la traza deja de acreditarse y `traceCount === 0`. Nunca borra el
-    proyecto ni datos preexistentes.
+  - **Limpieza segura por traza**: antes de empezar y al terminar comprueba ausencia real de
+    trazas mediante la lista directa sin caché `GET /v1/projects/{project}/traces?limit=2`
+    (`404` si el proyecto no existe o `data: [], next_cursor: null`), ya que `Project.traceCount`
+    en GraphQL de Phoenix 22.1.0 usa un dataloader con caché TTL invalidado de forma asíncrona
+    tras `DELETE /v1/traces/{trace_identifier}`. Durante las fases acreditadas exige además
+    `traceCount === 1` en GraphQL y coincidencia exacta de 1 traza en la lista REST. Calcula el
+    `traceID` opaco desde `executionId` antes de cualquier envío y registra
+    `DELETE /v1/traces/{trace_identifier}` (`204` o `404`) en `t.after` para ejecutarse incluso
+    ante fallos previos a la respuesta. Nunca borra el proyecto ni datos preexistentes.
   - **Reinicio con caída observada**: requiere además
     `EVAGENTIC_PHOENIX_RESTART_CMD=<comando que para y arranca Phoenix con el mismo
     almacenamiento>`. El arnés lanza el comando de forma asíncrona mientras sondea
-    `127.0.0.1:<puerto>`, exigiendo salida `0`, indisponibilidad observada durante la
-    ventana de reinicio (rechazando comandos no-op) y recuperación posterior de GraphQL con
-    huella idéntica, `traceCount === 1` y enlace exacto al origen upstream de Phoenix en
-    otra pestaña.
+    `127.0.0.1:<puerto>`, separa salida del proceso (`exit`) y cierre de pipes (`close`) con
+    drenado acotado y liberación de handles heredados según ADR 0009, detiene siempre el bucle
+    de sondeo en `finally` ante cualquier resultado o rechazo, y exige salida `0`,
+    indisponibilidad observada durante la ventana de reinicio (rechazando comandos no-op) y
+    recuperación posterior de GraphQL con huella idéntica, `traceCount === 1` y enlace exacto
+    al origen upstream de Phoenix en otra pestaña.
 
 ## Límites y estado de validación
 
