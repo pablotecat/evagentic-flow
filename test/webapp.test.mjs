@@ -1473,10 +1473,11 @@ test('las rúbricas y evaluaciones leen fixtures sintéticos de sólo lectura si
 const PHOENIX_SPAN_NAMES = new Set(['execution', 'session', 'model-step']);
 const PHOENIX_ALLOWED_ATTRIBUTES = new Set(['openinference.span.kind', 'evagentic.action',
   'evagentic.status', 'evagentic.dispatch', 'evagentic.capture_gap_rows', 'evagentic.orphaned_references',
+  'evagentic.incomplete_sessions_omitted', 'evagentic.incomplete_intervals_omitted',
   'evagentic.relation', 'evagentic.phase', 'evagentic.tools_observed', 'evagentic.skills_observed',
-  'evagentic.steps_without_observed_start', 'evagentic.outcome', 'evagentic.finish',
+  'evagentic.steps_without_valid_interval', 'evagentic.outcome', 'evagentic.finish',
   'llm.model_name', 'evagentic.provider', 'llm.token_count.prompt', 'llm.token_count.completion',
-  'llm.token_count.total', 'evagentic.tokens_basis', 'evagentic.tokens_source',
+  'evagentic.tokens_basis', 'evagentic.tokens_source',
   'evagentic.opencode_cost_estimate_usd', 'evagentic.cost_basis', 'evagentic.cost_source',
   'evagentic.time_to_first_fragment_ms', 'openinference.project.name', 'service.name']);
 
@@ -1501,7 +1502,21 @@ test('la exportación manual a Phoenix aísla la proyección y no altera la evid
   const disabledState = await appFetch(plain.app, `/api/executions/${executionId}/phoenix`);
   assert.equal(disabledState.status, 403);
   assert.equal(disabledState.body.error, 'phoenix-not-enabled');
+  const dataDirectory = plain.app.config.dataDirectory;
   await plain.app.close();
+
+  await writeFile(join(dataDirectory, 'index-review-required'), 'unclean\n');
+  const degraded = await startApp({ configPath: plain.configPath, phoenix: { baseURL: receiver.baseURL,
+    syntheticProviders: ['synthetic'], labels: { providers: ['synthetic'], models: ['synthetic/synthetic'] } } });
+  const degradedExport = await appFetch(degraded, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
+  assert.equal(degradedExport.status, 503);
+  assert.equal(degradedExport.body.error, 'index-review-required');
+  const degradedState = await appFetch(degraded, `/api/executions/${executionId}/phoenix`);
+  assert.equal(degradedState.status, 503);
+  assert.equal(degradedState.body.error, 'index-review-required');
+  assert.equal(receiver.requests.length, 0);
+  await degraded.close();
+  await rm(join(dataDirectory, 'index-review-required'));
 
   const app = await startApp({ configPath: plain.configPath, phoenix: { baseURL: receiver.baseURL,
     syntheticProviders: ['synthetic'], labels: { providers: ['synthetic'], models: ['synthetic/synthetic'] } } });
@@ -1537,31 +1552,36 @@ test('la exportación manual a Phoenix aísla la proyección y no altera la evid
   assert.equal(sent.status, 200);
   const traceID = sent.body.phoenix.traceID;
   assert.match(traceID, /^[0-9a-f]{32}$/);
-  assert.equal(sent.body.phoenix.viewerURL, `${receiver.baseURL}/traces?traceid=${traceID}`);
+  assert.equal(sent.body.phoenix.viewerURL, `${receiver.baseURL}/redirects/traces/${traceID}`);
   const linked = await appFetch(app, `/api/executions/${executionId}/phoenix`);
   assert.equal(linked.body.query, 'verified');
   assert.equal(linked.body.trace.traceID, traceID);
-  assert.equal(linked.body.trace.viewerURL, `${receiver.baseURL}/traces?traceid=${traceID}`);
+  assert.equal(linked.body.trace.viewerURL, `${receiver.baseURL}/redirects/traces/${traceID}`);
 
   const exports = receiver.requests.filter(request => request.url === '/v1/traces');
   assert.equal(exports.length, 2);
-  const payload = JSON.parse(exports.at(-1).body);
+  assert.equal(exports.at(-1).contentType, 'application/x-protobuf');
+  const payload = exports.at(-1).decoded;
   const spans = payload.resourceSpans[0].scopeSpans[0].spans;
   assert.ok(spans.length >= 3);
   for (const span of spans) {
     assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected span name ${span.name}`);
     assert.equal(span.traceId, traceID);
     assert.match(span.spanId, /^[0-9a-f]{16}$/);
+    assert.ok(BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
     for (const attribute of span.attributes) {
       assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(attribute.key), `unexpected attribute ${attribute.key}`);
+      assert.notEqual(attribute.key, 'llm.token_count.total');
     }
     assert.ok(span.parentSpanId === undefined || /^[0-9a-f]{16}$/.test(span.parentSpanId));
   }
-  const sameIdentitySpans = receiver.requests
-    .filter(request => request.url === '/v1/traces')
-    .map(request => JSON.parse(request.body).resourceSpans[0].scopeSpans[0].spans[0].traceId);
+  const sameIdentitySpans = exports.map(request => request.decoded.resourceSpans[0].scopeSpans[0].spans[0].traceId);
   assert.ok(new Set(sameIdentitySpans).size === 1, 'the same execution exported two trace identities');
-  const serialized = receiver.requests.map(request => request.body).join('\n');
+  const serialized = [
+    ...exports.map(request => JSON.stringify(request.decoded)),
+    ...exports.map(request => request.raw.toString('latin1')),
+    ...receiver.requests.filter(request => request.body).map(request => request.body),
+  ].join('\n');
   for (const forbidden of ['synthetic-secret-42', 'Encargo sintético de Phoenix', rootSessionID,
     promptMessageID, 'SYNTHETIC_USAGE_A', instance.root, 'synthetic-header-secret']) {
     assert.ok(!serialized.includes(forbidden), `the exported trace leaked ${forbidden}`);

@@ -46,6 +46,7 @@ export const PHOENIX_ERRORS: Record<string, string> = {
   'execution-not-closed': 'El envío a Phoenix exige un cierre técnico acreditado de la ejecución.',
   'execution-not-synthetic': 'Sólo se exportan ejecuciones sintéticas acreditadas de una instancia aislada.',
   'evidence-unavailable': 'La evidencia de esta ejecución no está legible en la captura; no se envió nada.',
+  'index-review-required': 'El índice local requiere revisión; no se exporta a Phoenix hasta resolverlo.',
   'export-unconfirmed': 'El envío a Phoenix no quedó acreditado; la evidencia sigue disponible aquí.',
   'phoenix-unreachable': 'Phoenix local no está accesible; la evidencia sigue disponible aquí.',
   'phoenix-rejected': 'Phoenix local rechazó el envío; la evidencia sigue disponible aquí.',

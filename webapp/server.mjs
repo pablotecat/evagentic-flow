@@ -714,6 +714,7 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       const execution = store.byId(phoenixExport[1]);
       if (!execution) return json(response, 404, { error: 'unknown-execution' });
       if (!phoenixExporter) return json(response, 403, { error: 'phoenix-not-enabled' });
+      if (store.failed()) return json(response, 503, { error: 'index-review-required' });
       if (!isTerminal(execution) || execution.finishedAt === null) {
         return json(response, 409, { error: 'execution-not-closed' });
       }
@@ -724,7 +725,7 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       }
       const trace = await readTrace(config.captureDirectory, execution.sessionID, null);
       if (!trace.ok) return json(response, 503, { error: 'evidence-unavailable' });
-      if (!phoenixEligibility(phoenixExporter, trace).ok) {
+      if (!phoenixEligibility(phoenixExporter, trace, execution).ok) {
         return json(response, 422, { error: 'execution-not-synthetic' });
       }
       const projection = projectPhoenixTrace({ execution, evidence, trace, phoenix: phoenixExporter });
@@ -739,6 +740,7 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       const execution = store.byId(phoenixState[1]);
       if (!execution) return json(response, 404, { error: 'unknown-execution' });
       if (!phoenixExporter) return json(response, 403, { error: 'phoenix-not-enabled' });
+      if (store.failed()) return json(response, 503, { error: 'index-review-required' });
       if (!isTerminal(execution) || execution.finishedAt === null) {
         return json(response, 200, { enabled: true, closed: false, trace: null });
       }

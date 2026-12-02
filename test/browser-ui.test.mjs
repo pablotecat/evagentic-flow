@@ -3712,7 +3712,7 @@ test('UI: regresiones #50 en puntuaciones sin escala, rúbrica ambigua/duplicada
 
 test('UI: envío manual a Phoenix y enlace a la traza acreditada', { timeout: 120000 }, async t => {
   const traceID = 'c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5';
-  const viewerURL = `http://127.0.0.1:6006/traces?traceid=${traceID}`;
+  const viewerURL = `http://127.0.0.1:6006/redirects/traces/${traceID}`;
   const phoenix = { trace: null, fail: false };
   const { app, page, phoenixExports } = await openUi(t, {
     list: () => jsonResponse({ executions: [execution('11111111-1111-1111-1111-111111111111')] }),
@@ -3752,6 +3752,52 @@ test('UI: envío manual a Phoenix y enlace a la traza acreditada', { timeout: 12
   assert.equal(await link.getAttribute('href'), viewerURL);
   assert.equal(phoenixExports.length, 2);
   assert.equal(new Set(phoenixExports.map(entry => entry.id)).size, 1);
+});
+
+test('UI: el estado, envío y error de Phoenix no se cruzan al cambiar de ejecución', { timeout: 120000 }, async t => {
+  const firstId = '11111111-1111-1111-1111-111111111111';
+  const secondId = '22222222-2222-2222-2222-222222222222';
+  let releaseFirstExport;
+  const firstExportPending = new Promise(resolve => { releaseFirstExport = resolve; });
+  const { app, page } = await openUi(t, {
+    list: () => jsonResponse({ executions: [execution(firstId), execution(secondId)] }),
+    detail: id => jsonResponse({
+      execution: execution(id),
+      stop: { requested: false },
+      recorder: { readable: true, status: 'prepared', reviewRequired: false, pilotReady: true },
+      conversation: { entries: [{ text: `Encargo ${id.slice(0, 8)}` }], responses: [] },
+      capture: { readable: true, captureIDs: ['cap-1'], recorderFailed: false, horizon: null,
+        scope: { kind: 'observed-session-tree', rootSessionID: 'ses_root_exec', sessionIDs: ['ses_root_exec'] },
+        gaps: [], omissions: [] },
+      interactions: { pending: [], resolved: [], readErrors: [] },
+    }),
+    phoenix: () => jsonResponse({ enabled: true, closed: true, query: 'trace-not-verified', trace: null }),
+    phoenixExport: async id => {
+      if (id === firstId) {
+        await firstExportPending;
+        return jsonResponse({ error: 'export-unconfirmed', reason: 'phoenix-unreachable' }, 502);
+      }
+      return jsonResponse({ error: 'export-unconfirmed', reason: 'phoenix-rejected' }, 502);
+    },
+  });
+  await page.goto(`${app.url}/#/executions/${firstId}/conversation`);
+  await page.getByRole('heading', { name: 'Ejecución 11111111' }).waitFor();
+  const sendFirst = page.getByRole('button', { name: 'Enviar a Phoenix' });
+  await sendFirst.waitFor();
+  await sendFirst.click();
+  await page.getByRole('button', { name: 'Enviando…' }).waitFor();
+
+  await page.goto(`${app.url}/#/executions/${secondId}/conversation`);
+  await page.getByRole('heading', { name: 'Ejecución 22222222' }).waitFor();
+  const sendSecond = page.getByRole('button', { name: 'Enviar a Phoenix' });
+  await sendSecond.waitFor();
+  assert.equal(await sendSecond.isDisabled(), false);
+  assert.equal(await page.locator('[data-phoenix-error]').count(), 0);
+
+  releaseFirstExport();
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator('[data-phoenix-error]').count(), 0);
+  assert.equal(await sendSecond.isDisabled(), false);
 });
 
 test('UI: el panel de Phoenix no aparece con la exportación apagada', { timeout: 120000 }, async t => {
