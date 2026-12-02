@@ -138,8 +138,7 @@ de los ADR 0005 y 0007: las conserva.
 
 ## Límites y estado de validación
 
-- **Decisión actualizada de entorno y validación pendiente (#54 sin dar por validada
-  hasta ejecutar la prueba real):** el operador retiró la exigencia de bloqueo y
+- **Decisión de entorno y alcance de la validación:** el operador retiró la exigencia de bloqueo y
   monitorización de tráfico de red/DNS a nivel del sistema (#52 comentario `7359549183`,
   #54 comentario `7359556010`) y autorizó preparar una instancia local de Arize Phoenix
   real en un entorno Python temporal local en `127.0.0.1`, sin instalación global ni
@@ -150,10 +149,11 @@ de los ADR 0005 y 0007: las conserva.
   permitida y señuelos excluidos. Las pruebas offline con
   `test/support/phoenix-receiver.mjs` acreditan la capa OTLP/HTTP Protobuf enviada, la
   lista independiente de campos/señuelos, la ausencia de `llm.token_count.total` enviado y
-  GraphQL Relay Connection; `test/phoenix-real.test.mjs` cubre la capa recibida y el visor
-  de Phoenix real pero queda **aún no ejecutada**, por lo que este ADR **no afirma
-  validación contra Phoenix real** hasta ejecutarla sobre la instancia local confirmada y
-  documentar lo observado.
+  GraphQL Relay Connection. `test/phoenix-real.test.mjs` pasó **2/2** en el entorno
+  dedicado con Phoenix 22.1.0: envío manual y apertura de la traza exacta en otra
+  pestaña, paridad de modelo y consumo con el lector, y aviso ante destino apagado sin
+  cambiar la evidencia ni relanzar el trabajo. El proyecto sintético se borró al
+  terminar y se verificó que ya no estaba disponible en Phoenix.
 - **Alcance del detalle de acciones por sesión (#55 separado):** este corte proyecta la
   traza mínima (envolvente de ejecución, sesiones con intervalo observado válido y pasos
   de modelo completos con listas resumidas de herramientas y skills permitidas). No cubre
