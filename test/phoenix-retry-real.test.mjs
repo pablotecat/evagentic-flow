@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
-import { eventually, fixture, records } from './support/instance.mjs';
+import { eventually, fixture } from './support/instance.mjs';
 import { startPhoenixForwardProxy } from './support/phoenix-proxy.mjs';
+import { decodeOtlpTraceRequest } from './support/phoenix-receiver.mjs';
 import { appFetch, createExecution, executionDetail, launchWebapp } from './support/webapp.mjs';
 
 const RAW_PHOENIX_URL = process.env.EVAGENTIC_PHOENIX_REAL_URL?.trim() ?? '';
@@ -24,6 +28,19 @@ const parseLoopbackPhoenix = raw => {
   return { baseURL: raw, port };
 };
 
+const PROJECT_TRACE_COUNT_QUERY = [
+  'query ProjectTraceCount($projectName: String!) {',
+  '  projects(first: 50, filter: { col: name, value: $projectName }) {',
+  '    edges {',
+  '      node {',
+  '        name',
+  '        traceCount',
+  '      }',
+  '    }',
+  '  }',
+  '}',
+].join('\n');
+
 const INSPECT_TRACE_QUERY = [
   'query InspectPhoenixTrace($projectName: String!, $traceId: ID!) {',
   '  projects(first: 50, filter: { col: name, value: $projectName }) {',
@@ -31,11 +48,15 @@ const INSPECT_TRACE_QUERY = [
   '      node {',
   '        id',
   '        name',
+  '        traceCount',
   '        trace(traceId: $traceId) {',
   '          id',
   '          traceId',
   '          numSpans',
-  '          spans(first: 50) {',
+  '          spans(first: 100) {',
+  '            pageInfo {',
+  '              hasNextPage',
+  '            }',
   '            edges {',
   '              node {',
   '                spanId',
@@ -63,6 +84,16 @@ const SYNTHETIC_PHOENIX_OPTIONS = baseURL => ({
   labels: { providers: ['synthetic'], models: ['synthetic/synthetic'] },
 });
 
+const hashCapture = async directory => {
+  const names = (await readdir(directory)).filter(name => name.endsWith('.jsonl')).sort();
+  assert.ok(names.length >= 1, 'capture directory has no JSONL files to protect');
+  const parts = [];
+  for (const name of names) {
+    parts.push(name, createHash('sha256').update(await readFile(join(directory, name))).digest('hex'));
+  }
+  return parts.join('\n');
+};
+
 const flattenAttributes = (value, prefix = '', result = {}) => {
   const parsed = typeof value === 'string' ? JSON.parse(value) : value;
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return result;
@@ -77,7 +108,7 @@ const flattenAttributes = (value, prefix = '', result = {}) => {
   return result;
 };
 
-const loopbackRequest = (port, method, path, contentType, body) => new Promise((resolve, reject) => {
+const loopbackRequest = (port, method, path, contentType, body, timeoutMs = 30000) => new Promise((resolve, reject) => {
   const request = http.request({
     host: '127.0.0.1',
     port,
@@ -87,7 +118,7 @@ const loopbackRequest = (port, method, path, contentType, body) => new Promise((
       'content-type': contentType,
       'content-length': String(body.byteLength),
     },
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(timeoutMs),
   }, response => {
     const chunks = [];
     response.on('data', chunk => chunks.push(chunk));
@@ -101,8 +132,25 @@ const loopbackRequest = (port, method, path, contentType, body) => new Promise((
   request.end(contentType === null ? undefined : body);
 });
 
-const postLoopbackJson = (phoenix, path, payload) => loopbackRequest(phoenix.port, 'POST', path,
-  'application/json', Buffer.from(JSON.stringify(payload), 'utf8'));
+const postLoopbackJson = (phoenix, path, payload, timeoutMs = 30000) => loopbackRequest(
+  phoenix.port, 'POST', path, 'application/json', Buffer.from(JSON.stringify(payload), 'utf8'), timeoutMs);
+
+const queryProjectTraceCount = async phoenix => {
+  const response = await postLoopbackJson(phoenix, '/graphql', {
+    query: PROJECT_TRACE_COUNT_QUERY,
+    variables: { projectName: EXPECTED_PROJECT_NAME },
+  });
+  assert.equal(response.status, 200, `Phoenix GraphQL returned HTTP ${response.status}`);
+  const parsed = JSON.parse(response.text);
+  assert.ok(!Array.isArray(parsed.errors) || parsed.errors.length === 0,
+    'Phoenix GraphQL returned errors while reading project traceCount');
+  const projectEdge = (parsed?.data?.projects?.edges ?? [])
+    .find(edge => edge?.node?.name === EXPECTED_PROJECT_NAME);
+  if (!projectEdge) return 0;
+  assert.equal(typeof projectEdge.node.traceCount, 'number',
+    'Phoenix GraphQL did not return a numeric traceCount');
+  return projectEdge.node.traceCount;
+};
 
 const queryPhoenixTrace = async (phoenix, traceID) => {
   const response = await postLoopbackJson(phoenix, '/graphql', {
@@ -116,13 +164,21 @@ const queryPhoenixTrace = async (phoenix, traceID) => {
   const projectEdge = (parsed?.data?.projects?.edges ?? [])
     .find(edge => edge?.node?.name === EXPECTED_PROJECT_NAME);
   assert.ok(projectEdge, 'the synthetic project was not found in Phoenix');
+  assert.equal(projectEdge.node.traceCount, 1,
+    `expected exactly 1 trace in project "${EXPECTED_PROJECT_NAME}", found ${projectEdge.node.traceCount}`);
   const trace = projectEdge.node.trace;
   assert.ok(trace && typeof trace.traceId === 'string', 'the exported trace was not found in Phoenix');
   assert.equal(trace.traceId.toLowerCase(), traceID.toLowerCase());
+  assert.equal(typeof trace.numSpans, 'number', 'Phoenix trace did not return numeric numSpans');
+  assert.equal(trace.spans?.pageInfo?.hasNextPage, false,
+    'Phoenix trace spans were truncated by pagination');
   const spanEdges = trace?.spans?.edges;
   assert.ok(Array.isArray(spanEdges), 'Phoenix trace did not return spans.edges');
+  assert.equal(spanEdges.length, trace.numSpans,
+    `Phoenix returned ${spanEdges.length} spans but numSpans is ${trace.numSpans}`);
   return {
     projectGlobalID: projectEdge.node.id,
+    traceCount: projectEdge.node.traceCount,
     traceGlobalID: trace.id,
     traceID: trace.traceId,
     numSpans: trace.numSpans,
@@ -160,12 +216,57 @@ const assertTraceCarriesConsumption = inspected => {
 const postRawOtlp = (phoenix, raw) => loopbackRequest(phoenix.port, 'POST', '/v1/traces',
   'application/x-protobuf', raw);
 
-const deletePhoenixProject = async phoenix => {
+const deletePhoenixTrace = async (phoenix, traceID) => {
   const response = await loopbackRequest(phoenix.port, 'DELETE',
-    `/v1/projects/${encodeURIComponent(EXPECTED_PROJECT_NAME)}`, null, undefined);
+    `/v1/traces/${encodeURIComponent(traceID)}`, null, undefined);
   assert.ok(response.status === 204 || response.status === 404,
-    `deleting the synthetic project failed with HTTP ${response.status}: ${response.text}`);
+    `deleting the synthetic trace failed with HTTP ${response.status}: ${response.text}`);
   return response.status;
+};
+
+const runRestartObservingDowntime = async (phoenix, command, timeoutMs = 240000) => {
+  let sawDowntime = false;
+  let running = true;
+  const stdout = [];
+  const stderr = [];
+  const child = spawn(command, { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', chunk => stdout.push(chunk));
+  child.stderr.on('data', chunk => stderr.push(chunk));
+
+  const exitPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`the Phoenix restart command timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.once('error', error => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      running = false;
+      resolve({ code, signal });
+    });
+  });
+
+  const probeLoop = (async () => {
+    while (running) {
+      try {
+        const probe = await postLoopbackJson(phoenix, '/graphql',
+          { query: '{ projects(first: 1) { edges { node { id } } } }' }, 500);
+        if (probe.status !== 200) sawDowntime = true;
+      } catch {
+        sawDowntime = true;
+      }
+      if (running) await delay(50);
+    }
+  })();
+
+  const [result] = await Promise.all([exitPromise, probeLoop]);
+  assert.equal(result.code, 0,
+    `the Phoenix restart command failed (code=${result.code}, signal=${result.signal})\nstdout: ${Buffer.concat(stdout).toString('utf8')}\nstderr: ${Buffer.concat(stderr).toString('utf8')}`);
+  assert.equal(sawDowntime, true,
+    'Phoenix was never observed down during EVAGENTIC_PHOENIX_RESTART_CMD; a no-op command does not prove a restart');
 };
 
 const awaitSucceededExecution = async (app, executionId) => eventually(async () => {
@@ -186,14 +287,14 @@ const freePort = () => new Promise((resolve, reject) => {
   });
 });
 
-const assertInvariantsUntouched = async (app, instance, executionId, { journalBefore, trafficBefore, executionsBefore }) => {
+const assertInvariantsUntouched = async (app, instance, executionId, { captureHashBefore, trafficBefore, executionsBefore }) => {
   const detail = await executionDetail(app, executionId);
   assert.equal(detail.status, 200);
   assert.equal(detail.body.execution.status, 'succeeded');
   assert.ok(detail.body.capture.readable);
   assert.equal(await executionCount(app), executionsBefore,
     'failing or retrying the export created another execution');
-  assert.equal(JSON.stringify(await records(instance.captureDirectory)), journalBefore,
+  assert.equal(await hashCapture(instance.captureDirectory), captureHashBefore,
     'an export failure, retry or duplicate delivery altered the capture journal');
   assert.equal(instance.simulationLog().split('\n').filter(Boolean).length, trafficBefore,
     'an export failure, retry or duplicate delivery dispatched synthetic traffic');
@@ -231,6 +332,14 @@ const assertResolvedPhoenixTraceURL = (urlText, { baseURL, projectGlobalID, trac
 test('Phoenix real: reenvío, reintento y doble entrega no duplican la traza ni el consumo',
   { skip: !RAW_PHOENIX_URL ? SKIP_REASON : false, timeout: 420000 }, async t => {
     const phoenix = parseLoopbackPhoenix(RAW_PHOENIX_URL);
+    assert.equal(await queryProjectTraceCount(phoenix), 0,
+      'the synthetic project already has traces before the test started; refusing to proceed');
+
+    let createdTraceID = null;
+    t.after(async () => {
+      if (createdTraceID) await deletePhoenixTrace(phoenix, createdTraceID);
+    });
+
     const instance = await fixture(t, { simulation: true, modelCost: { input: 1, output: 2 },
       config: { secrets: ['synthetic-secret-42'] } });
 
@@ -245,13 +354,13 @@ test('Phoenix real: reenvío, reintento y doble entrega no duplican la traza ni 
     const rootSessionID = detail.body.execution.sessionID;
 
     const invariants = {
-      journalBefore: JSON.stringify(await records(instance.captureDirectory)),
+      captureHashBefore: await hashCapture(instance.captureDirectory),
       trafficBefore: instance.simulationLog().split('\n').filter(Boolean).length,
       executionsBefore: await executionCount(unreachable.app),
     };
     const fresh = await appFetch(unreachable.app, `/api/executions/${executionId}/phoenix`);
     assert.equal(fresh.body.closed, true);
-    assert.equal(fresh.body.query, 'trace-not-verified');
+    assert.equal(fresh.body.query, 'phoenix-unreachable');
     assert.equal(fresh.body.trace, null);
 
     const down = await appFetch(unreachable.app, `/api/executions/${executionId}/phoenix/export`,
@@ -272,6 +381,7 @@ test('Phoenix real: reenvío, reintento y doble entrega no duplican la traza ni 
     assert.equal(proxy.deliveries().length, 1);
     const deliveredRaw = proxy.deliveries()[0].raw;
     assert.ok(deliveredRaw.byteLength > 0);
+    createdTraceID = decodeOtlpTraceRequest(deliveredRaw).resourceSpans[0].scopeSpans[0].spans[0].traceId;
     await assertInvariantsUntouched(app, instance, executionId, invariants);
 
     const visible = await eventually(async () => {
@@ -279,8 +389,9 @@ test('Phoenix real: reenvío, reintento y doble entrega no duplican la traza ni 
       return state.body.query === 'verified' ? state : undefined;
     }, 'the delivered trace never became accredited in Phoenix', 60000);
     const traceID = visible.body.trace.traceID;
+    assert.equal(traceID, createdTraceID);
     const viewerURL = visible.body.trace.viewerURL;
-    assert.equal(viewerURL, `${phoenix.baseURL}/redirects/traces/${traceID}`);
+    assert.equal(viewerURL, `${proxy.baseURL}/redirects/traces/${traceID}`);
 
     proxy.state.silent = false;
     const retried = await appFetch(app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
@@ -310,6 +421,7 @@ test('Phoenix real: reenvío, reintento y doble entrega no duplican la traza ni 
     const retriedAgain = await appFetch(app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
     assert.equal(retriedAgain.status, 200);
     assert.equal(retriedAgain.body.phoenix.delivery, 'already-verified');
+    assert.equal(retriedAgain.body.phoenix.viewerURL, viewerURL);
     assert.equal(proxy.deliveries().length, 1);
     const finalDetail = await assertInvariantsUntouched(app, instance, executionId, invariants);
     assert.equal(finalDetail.body.conversation.entries[0].text,
@@ -317,18 +429,27 @@ test('Phoenix real: reenvío, reintento y doble entrega no duplican la traza ni 
     assert.ok(!JSON.stringify(beforeReplay).includes(rootSessionID),
       'the inspected trace leaked the raw session identifier');
 
-    await deletePhoenixProject(phoenix);
+    await deletePhoenixTrace(phoenix, traceID);
     const afterDeletion = await eventually(async () => {
       const state = await appFetch(app, `/api/executions/${executionId}/phoenix`);
       return state.body.query === 'trace-not-verified' ? state : undefined;
-    }, 'the trace stayed accredited after the synthetic project was deleted', 60000);
+    }, 'the trace stayed accredited after it was deleted', 60000);
     assert.equal(afterDeletion.body.trace, null);
+    assert.equal(await queryProjectTraceCount(phoenix), 0);
   });
 
 test('Phoenix real: reiniciar con almacenamiento persistente conserva la traza y el enlace exacto',
   { skip: !RAW_PHOENIX_URL ? RESTART_SKIP_REASON : !RESTART_COMMAND ? RESTART_SKIP_REASON : false,
     timeout: 420000 }, async t => {
     const phoenix = parseLoopbackPhoenix(RAW_PHOENIX_URL);
+    assert.equal(await queryProjectTraceCount(phoenix), 0,
+      'the synthetic project already has traces before the restart test started; refusing to proceed');
+
+    let createdTraceID = null;
+    t.after(async () => {
+      if (createdTraceID) await deletePhoenixTrace(phoenix, createdTraceID);
+    });
+
     const instance = await fixture(t, { simulation: true, modelCost: { input: 1, output: 2 },
       config: { secrets: ['synthetic-secret-42'] } });
     const { app } = await launchWebapp(t, instance, { phoenix: SYNTHETIC_PHOENIX_OPTIONS(RAW_PHOENIX_URL) });
@@ -340,7 +461,7 @@ test('Phoenix real: reiniciar con almacenamiento persistente conserva la traza y
     await awaitSucceededExecution(app, executionId);
 
     const invariants = {
-      journalBefore: JSON.stringify(await records(instance.captureDirectory)),
+      captureHashBefore: await hashCapture(instance.captureDirectory),
       trafficBefore: instance.simulationLog().split('\n').filter(Boolean).length,
       executionsBefore: await executionCount(app),
     };
@@ -349,12 +470,13 @@ test('Phoenix real: reiniciar con almacenamiento persistente conserva la traza y
     assert.equal(sent.status, 200);
     assert.equal(sent.body.phoenix.delivery, 'otlp');
     const traceID = sent.body.phoenix.traceID;
+    createdTraceID = traceID;
+    const expectedUpstreamViewerURL = `${phoenix.baseURL}/redirects/traces/${traceID}`;
+    assert.equal(sent.body.phoenix.viewerURL, expectedUpstreamViewerURL);
     const beforeRestart = await queryPhoenixTrace(phoenix, traceID);
     assertTraceCarriesConsumption(beforeRestart);
 
-    const restart = spawnSync(RESTART_COMMAND, { shell: true, encoding: 'utf8', timeout: 240000 });
-    assert.equal(restart.status, 0,
-      `the Phoenix restart command failed\nstdout: ${restart.stdout}\nstderr: ${restart.stderr}`);
+    await runRestartObservingDowntime(phoenix, RESTART_COMMAND);
     await eventually(async () => {
       const probe = await postLoopbackJson(phoenix, '/graphql',
         { query: '{ projects(first: 1) { edges { node { id } } } }' });
@@ -364,7 +486,7 @@ test('Phoenix real: reiniciar con almacenamiento persistente conserva la traza y
     const stateAfter = await appFetch(app, `/api/executions/${executionId}/phoenix`);
     assert.equal(stateAfter.body.query, 'verified');
     assert.equal(stateAfter.body.trace.traceID, traceID);
-    assert.equal(stateAfter.body.trace.viewerURL, sent.body.phoenix.viewerURL);
+    assert.equal(stateAfter.body.trace.viewerURL, expectedUpstreamViewerURL);
     const afterRestart = await queryPhoenixTrace(phoenix, traceID);
     assert.deepEqual(afterRestart, beforeRestart,
       'the trace changed across the Phoenix restart');
@@ -377,6 +499,7 @@ test('Phoenix real: reiniciar con almacenamiento persistente conserva la traza y
     await page.goto(`${app.url}/#/executions/${encodeURIComponent(executionId)}/conversation`);
     const link = page.getByRole('link', { name: 'Ver en Phoenix' });
     await link.waitFor({ timeout: 30000 });
+    assert.equal(await link.getAttribute('href'), expectedUpstreamViewerURL);
     assert.equal(await link.getAttribute('target'), '_blank');
     assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
     assert.equal(await link.getAttribute('data-phoenix-trace'), traceID);
@@ -394,10 +517,11 @@ test('Phoenix real: reiniciar con almacenamiento persistente conserva la traza y
 
     await assertInvariantsUntouched(app, instance, executionId, invariants);
 
-    await deletePhoenixProject(phoenix);
+    await deletePhoenixTrace(phoenix, traceID);
     const afterDeletion = await eventually(async () => {
       const state = await appFetch(app, `/api/executions/${executionId}/phoenix`);
       return state.body.query === 'trace-not-verified' ? state : undefined;
-    }, 'the trace stayed accredited after the synthetic project was deleted', 60000);
+    }, 'the trace stayed accredited after it was deleted', 60000);
     assert.equal(afterDeletion.body.trace, null);
+    assert.equal(await queryProjectTraceCount(phoenix), 0);
   });

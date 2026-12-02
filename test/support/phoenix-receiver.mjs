@@ -231,10 +231,13 @@ export function startPhoenixReceiver(t, options = {}) {
             const projectAttr = resourceSpan.resource.attributes
               .find(attribute => attribute.key === 'openinference.project.name');
             const projectName = projectAttr?.value?.stringValue || 'default';
-            if (!byProject.has(projectName)) byProject.set(projectName, new Set());
+            if (!byProject.has(projectName)) byProject.set(projectName, new Map());
             const projectTraces = byProject.get(projectName);
             for (const scopeSpan of resourceSpan.scopeSpans) {
-              for (const span of scopeSpan.spans) projectTraces.add(span.traceId);
+              for (const span of scopeSpan.spans) {
+                if (!projectTraces.has(span.traceId)) projectTraces.set(span.traceId, new Set());
+                projectTraces.get(span.traceId).add(span.spanId);
+              }
             }
           }
           response.writeHead(200, { 'content-type': 'application/x-protobuf' });
@@ -260,17 +263,29 @@ export function startPhoenixReceiver(t, options = {}) {
           }
           const projectFilter = parsed?.variables?.projectName ?? null;
           const traceID = parsed?.variables?.traceId ?? null;
+          const spanFirst = typeof parsed?.variables?.spanFirst === 'number' && parsed.variables.spanFirst > 0
+            ? parsed.variables.spanFirst : 50;
           const visible = state.find && state.graphqlQueries > state.findAfter;
           const edges = [];
           for (const [name, traces] of byProject.entries()) {
             if (typeof projectFilter === 'string' && !name.toLowerCase().includes(projectFilter.toLowerCase())) {
               continue;
             }
+            const storedSpans = visible && typeof traceID === 'string' ? traces.get(traceID) : null;
+            const visibleSpans = storedSpans && typeof state.visibleSpanLimit === 'number'
+              ? [...storedSpans].slice(0, state.visibleSpanLimit)
+              : storedSpans ? [...storedSpans] : [];
             edges.push({
               node: {
                 name,
-                trace: (visible && typeof traceID === 'string' && traces.has(traceID))
-                  ? { traceId: traceID } : null,
+                trace: visibleSpans.length > 0
+                  ? {
+                    traceId: traceID,
+                    numSpans: visibleSpans.length,
+                    spans: {
+                      edges: visibleSpans.slice(0, spanFirst).map(spanId => ({ node: { spanId } })),
+                    },
+                  } : null,
               },
             });
           }

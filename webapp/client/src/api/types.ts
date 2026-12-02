@@ -182,7 +182,7 @@ export type PhoenixExported = {
   phoenix: {
     traceID: string;
     viewerURL: string;
-    delivery?: 'otlp' | 'already-verified';
+    delivery: 'otlp' | 'already-verified';
     exportedAt: string;
   };
 };

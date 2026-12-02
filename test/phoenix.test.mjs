@@ -10,6 +10,7 @@ import { PHOENIX_PROJECT_NAME, createPhoenix, encodeOtlpTraceRequest, phoenixTra
   phoenixEligibility, projectPhoenixTrace, sendPhoenixTrace, verifyPhoenixTrace } from '../webapp/phoenix.mjs';
 import { PHOENIX_ALLOWED_ATTRIBUTES, PHOENIX_SPAN_NAMES, decodeOtlpTraceRequest,
   startPhoenixReceiver } from './support/phoenix-receiver.mjs';
+import { startPhoenixForwardProxy } from './support/phoenix-proxy.mjs';
 
 const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
   ? join(process.env.LOCALAPPDATA, 'Temp/opencode') : tmpdir());
@@ -507,6 +508,40 @@ test('reintentar sin traza visible reenvía la misma carga byte a byte y sin acr
     'the retry produced a second trace identity for the same execution');
 });
 
+test('existencia parcial reenvía hasta acreditar todos los spans esperados y rechaza excedentes', async t => {
+  const receiver = await startPhoenixReceiver(t, { find: true });
+  const receiverPhx = receiverPhoenix(receiver.baseURL);
+  const projected = projection();
+  const expectedSpanIDs = projected.payload.resourceSpans[0].scopeSpans[0].spans.map(span => span.spanId);
+  assert.ok(expectedSpanIDs.length >= 3);
+
+  receiver.byProject.set(PHOENIX_PROJECT_NAME, new Map([[projected.traceID, new Set([expectedSpanIDs[0]])]]));
+  const partialCheck = await verifyPhoenixTrace(receiverPhx, projected.traceID, expectedSpanIDs);
+  assert.deepEqual(partialCheck, { ok: false, reason: 'trace-not-verified' });
+
+  receiver.state.visibleSpanLimit = 1;
+  setTimeout(() => { receiver.state.visibleSpanLimit = null; }, 40);
+  const resent = await sendPhoenixTrace(receiverPhx, projected, { verifyTimeoutMs: 1000, verifyIntervalMs: 15 });
+  assert.equal(resent.ok, true);
+  assert.equal(resent.delivery, 'otlp');
+  assert.equal(receiver.requests.filter(item => item.url === '/v1/traces').length, 1,
+    'a partial trace in Phoenix must trigger an OTLP resend');
+  assert.ok(receiver.state.graphqlQueries >= 3,
+    'post-send verification must wait until all expected spans are ingested');
+
+  const exactCheck = await verifyPhoenixTrace(receiverPhx, projected.traceID, expectedSpanIDs);
+  assert.deepEqual(exactCheck, { ok: true });
+
+  const repeated = await sendPhoenixTrace(receiverPhx, projected);
+  assert.equal(repeated.ok, true);
+  assert.equal(repeated.delivery, 'already-verified');
+  assert.equal(receiver.requests.filter(item => item.url === '/v1/traces').length, 1);
+
+  receiver.byProject.get(PHOENIX_PROJECT_NAME).get(projected.traceID).add('ffffffffffffffff');
+  const surplusCheck = await verifyPhoenixTrace(receiverPhx, projected.traceID, expectedSpanIDs);
+  assert.deepEqual(surplusCheck, { ok: false, reason: 'trace-not-verified' });
+});
+
 test('un 2xx OTLP sin acreditación tras espera acotada o en otro proyecto no ofrece enlace', async t => {
   const receiver = await startPhoenixReceiver(t, { find: false });
   const receiverPhx = receiverPhoenix(receiver.baseURL);
@@ -515,6 +550,10 @@ test('un 2xx OTLP sin acreditación tras espera acotada o en otro proyecto no of
   assert.equal(denied.reason, 'trace-not-verified');
   assert.equal(denied.viewerURL, undefined);
 
+  const projected = projection();
+  const wrongProjectSpans = projected.payload.resourceSpans[0].scopeSpans[0].spans.map(span => ({
+    node: { spanId: span.spanId },
+  }));
   const wrongProject = await startRawReceiver(t, (request, response) => {
     if (request.url === '/v1/traces') {
       response.writeHead(200, { 'content-type': 'application/x-protobuf' });
@@ -525,12 +564,21 @@ test('un 2xx OTLP sin acreditación tras espera acotada o en otro proyecto no of
     response.end(JSON.stringify({
       data: {
         projects: {
-          edges: [{ node: { name: 'Flujo en Proyecto Copia', trace: { traceId: phoenixTraceID(execution.id) } } }],
+          edges: [{
+            node: {
+              name: 'Flujo en Proyecto Copia',
+              trace: {
+                traceId: projected.traceID,
+                numSpans: wrongProjectSpans.length,
+                spans: { edges: wrongProjectSpans },
+              },
+            },
+          }],
         },
       },
     }));
   });
-  const wrongResult = await sendPhoenixTrace(receiverPhoenix(wrongProject.baseURL), projection(),
+  const wrongResult = await sendPhoenixTrace(receiverPhoenix(wrongProject.baseURL), projected,
     { verifyTimeoutMs: 40, verifyIntervalMs: 20 });
   assert.equal(wrongResult.ok, false);
   assert.equal(wrongResult.reason, 'trace-not-verified');
@@ -545,6 +593,8 @@ test('un phoenix apagado o que rechaza produce errores sanitizados de vocabulari
   const sent = await sendPhoenixTrace(receiverPhoenix(receiver.baseURL), projection());
   assert.equal(sent.ok, false);
   assert.equal(sent.reason, 'phoenix-rejected');
+  assert.equal(receiver.requests.filter(item => item.url === '/v1/traces').length, 0,
+    'a pre-check rejection must not blindly send OTLP');
   await receiver.close();
   const unreachable = await sendPhoenixTrace(receiverPhoenix(receiver.baseURL), projection());
   assert.equal(unreachable.reason, 'phoenix-unreachable');
@@ -563,6 +613,8 @@ test('la verificación sin respuesta Relay Connection interpretable se reporta s
   });
   const result = await sendPhoenixTrace(receiverPhoenix(plain.baseURL), projection());
   assert.equal(result.reason, 'invalid-verification-response');
+  assert.equal(plain.requests.filter(item => item.url === '/v1/traces').length, 0,
+    'an invalid verification response during pre-check must not blindly send OTLP');
 
   const legacyShape = await startRawReceiver(t, (request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' });
@@ -609,7 +661,7 @@ test('el envío no sigue redirecciones del receptor local', async t => {
   const result = await sendPhoenixTrace(receiverPhoenix(receiver.baseURL), projection());
   assert.equal(result.reason, 'phoenix-unreachable');
   assert.equal(redirected, 0);
-  assert.equal(receiver.requests.length, 2);
+  assert.equal(receiver.requests.length, 1);
 });
 
 test('los endpoints de phoenix rechazan exportar o acreditar cuando el índice está en review-required', async t => {
@@ -660,4 +712,57 @@ test('los endpoints de phoenix rechazan exportar o acreditar cuando el índice e
   assert.equal(state.status, 503);
   assert.deepEqual(await state.json(), { error: 'index-review-required' });
   assert.equal(receiver.requests.length, 0);
+});
+
+test('el proxy de reenvío valida el puerto loopback y filtra cabeceras hop-by-hop', async t => {
+  assert.throws(() => startPhoenixForwardProxy(t, 'http://127.0.0.1:0'), /port/i);
+  assert.throws(() => startPhoenixForwardProxy(t, 'http://127.0.0.1:70000'), /port/i);
+  assert.throws(() => startPhoenixForwardProxy(t, 'http://localhost:6006'), /127\.0\.0\.1/);
+
+  let observedHeaders = null;
+  const upstream = await startRawReceiver(t, (request, response) => {
+    observedHeaders = request.headers;
+    response.writeHead(200, {
+      'content-type': 'application/json',
+      connection: 'keep-alive, x-custom-hop',
+      'keep-alive': 'timeout=99',
+      'proxy-authenticate': 'Basic',
+      'x-custom-hop': 'drop-me',
+      'x-end-to-end': 'keep-me',
+    });
+    response.end('{"ok":true}');
+  });
+  const proxy = await startPhoenixForwardProxy(t, upstream.baseURL);
+
+  const response = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxy.port,
+      path: '/graphql',
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        connection: 'keep-alive, x-req-hop',
+        'keep-alive': 'timeout=5',
+        'x-req-hop': 'strip-me',
+        'x-keep': 'yes',
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end('{}');
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.body, '{"ok":true}');
+  assert.equal(observedHeaders['x-keep'], 'yes');
+  assert.equal(observedHeaders['x-req-hop'], undefined);
+  assert.equal(observedHeaders['keep-alive'], undefined);
+  assert.equal(response.headers['x-end-to-end'], 'keep-me');
+  assert.equal(response.headers['x-custom-hop'], undefined);
+  assert.equal(response.headers['proxy-authenticate'], undefined);
+  assert.notEqual(response.headers['keep-alive'], 'timeout=99');
 });

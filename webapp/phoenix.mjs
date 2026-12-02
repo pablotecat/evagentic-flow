@@ -8,6 +8,7 @@ export const PHOENIX_PROJECT_NAME = 'Flujo en Proyecto';
 const LOOPBACK_HTTP_URL = /^http:\/\/127\.0\.0\.1(?::(\d+))?$/;
 const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:#/ -]{0,63}$/;
 const HEX_TRACE_ID = /^[0-9a-f]{32}$/;
+const HEX_SPAN_ID = /^[0-9a-f]{16}$/;
 const LABEL_KINDS = ['providers', 'models', 'tools', 'skills'];
 const REQUEST_TIMEOUT = 10000;
 const VERIFY_TIMEOUT_MS = 1500;
@@ -37,13 +38,21 @@ const ALLOWED_COST_SOURCES = new Set([
 ]);
 
 const VERIFY_TRACE_QUERY = [
-  'query VerifyPhoenixTrace($projectName: String!, $traceId: ID!) {',
+  'query VerifyPhoenixTrace($projectName: String!, $traceId: ID!, $spanFirst: Int!) {',
   '  projects(first: 50, filter: { col: name, value: $projectName }) {',
   '    edges {',
   '      node {',
   '        name',
   '        trace(traceId: $traceId) {',
   '          traceId',
+  '          numSpans',
+  '          spans(first: $spanFirst) {',
+  '            edges {',
+  '              node {',
+  '                spanId',
+  '              }',
+  '            }',
+  '          }',
   '        }',
   '      }',
   '    }',
@@ -301,13 +310,39 @@ export const PHOENIX_EXPORT_REASONS = ['phoenix-unreachable', 'phoenix-rejected'
 export const phoenixViewerURL = (phoenix, traceID) =>
   `${phoenix.baseURL}/redirects/traces/${encodeURIComponent(traceID)}`;
 
-export async function verifyPhoenixTrace(phoenix, traceID) {
+export function projectionSpanIDs(projection) {
+  const ids = [];
+  for (const resourceSpan of projection?.payload?.resourceSpans ?? []) {
+    for (const scopeSpan of resourceSpan?.scopeSpans ?? []) {
+      for (const span of scopeSpan?.spans ?? []) {
+        if (typeof span?.spanId === 'string') ids.push(span.spanId);
+      }
+    }
+  }
+  return ids;
+}
+
+export async function verifyPhoenixTrace(phoenix, traceID, expectedSpanIDs = null) {
   if (typeof traceID !== 'string' || !HEX_TRACE_ID.test(traceID)) {
     return { ok: false, reason: 'trace-not-verified' };
   }
+  let expected = null;
+  if (expectedSpanIDs !== null && expectedSpanIDs !== undefined) {
+    const list = [...expectedSpanIDs];
+    if (list.length === 0) return { ok: false, reason: 'trace-not-verified' };
+    expected = new Set();
+    for (const id of list) {
+      if (typeof id !== 'string' || !HEX_SPAN_ID.test(id.toLowerCase())) {
+        return { ok: false, reason: 'trace-not-verified' };
+      }
+      expected.add(id.toLowerCase());
+    }
+    if (expected.size !== list.length) return { ok: false, reason: 'trace-not-verified' };
+  }
+  const spanFirst = expected ? Math.max(expected.size + 1, 50) : 50;
   const payload = Buffer.from(JSON.stringify({
     query: VERIFY_TRACE_QUERY,
-    variables: { projectName: PHOENIX_PROJECT_NAME, traceId: traceID },
+    variables: { projectName: PHOENIX_PROJECT_NAME, traceId: traceID, spanFirst },
   }), 'utf8');
   const response = await postLoopback(phoenix, '/graphql', 'application/json', payload);
   if (!response.ok) return response;
@@ -319,20 +354,44 @@ export async function verifyPhoenixTrace(phoenix, traceID) {
   }
   const edges = body?.data?.projects?.edges;
   if (!Array.isArray(edges)) return { ok: false, reason: 'invalid-verification-response' };
-  const accredited = edges.some(edge => edge?.node?.name === PHOENIX_PROJECT_NAME
-    && typeof edge?.node?.trace?.traceId === 'string'
-    && edge.node.trace.traceId.toLowerCase() === traceID.toLowerCase());
-  return accredited ? { ok: true } : { ok: false, reason: 'trace-not-verified' };
+  const projectEdge = edges.find(edge => edge?.node?.name === PHOENIX_PROJECT_NAME);
+  const trace = projectEdge?.node?.trace;
+  if (!trace || typeof trace.traceId !== 'string' || trace.traceId.toLowerCase() !== traceID.toLowerCase()) {
+    return { ok: false, reason: 'trace-not-verified' };
+  }
+  if (typeof trace.numSpans !== 'number' || !Number.isInteger(trace.numSpans) || trace.numSpans < 0
+    || !Array.isArray(trace.spans?.edges)) {
+    return { ok: false, reason: 'invalid-verification-response' };
+  }
+  const observed = new Set();
+  for (const edge of trace.spans.edges) {
+    const spanId = edge?.node?.spanId;
+    if (typeof spanId !== 'string') return { ok: false, reason: 'invalid-verification-response' };
+    observed.add(spanId.toLowerCase());
+  }
+  if (expected !== null) {
+    if (trace.numSpans !== expected.size || trace.spans.edges.length !== expected.size
+      || observed.size !== expected.size) {
+      return { ok: false, reason: 'trace-not-verified' };
+    }
+    for (const id of expected) {
+      if (!observed.has(id)) return { ok: false, reason: 'trace-not-verified' };
+    }
+    return { ok: true };
+  }
+  return trace.numSpans >= 1 && observed.size >= 1
+    ? { ok: true }
+    : { ok: false, reason: 'trace-not-verified' };
 }
 
-export const PHOENIX_DELIVERY_MODES = ['otlp', 'already-verified'];
-
 export async function sendPhoenixTrace(phoenix, projection, options = {}) {
-  const accredited = await verifyPhoenixTrace(phoenix, projection.traceID);
+  const expected = projectionSpanIDs(projection);
+  const accredited = await verifyPhoenixTrace(phoenix, projection.traceID, expected);
   if (accredited.ok) {
     return { ok: true, traceID: projection.traceID,
       viewerURL: phoenixViewerURL(phoenix, projection.traceID), delivery: 'already-verified' };
   }
+  if (accredited.reason !== 'trace-not-verified') return accredited;
   const body = encodeOtlpTraceRequest(projection.payload);
   if (body.byteLength > MAX_PAYLOAD_BYTES) return { ok: false, reason: 'export-too-large' };
   const response = await postLoopback(phoenix, '/v1/traces', 'application/x-protobuf', body);
@@ -343,7 +402,7 @@ export async function sendPhoenixTrace(phoenix, projection, options = {}) {
     ? options.verifyIntervalMs : VERIFY_INTERVAL_MS;
   const deadline = Date.now() + Math.max(0, verifyTimeoutMs);
   for (;;) {
-    const verified = await verifyPhoenixTrace(phoenix, projection.traceID);
+    const verified = await verifyPhoenixTrace(phoenix, projection.traceID, expected);
     if (verified.ok) {
       return { ok: true, traceID: projection.traceID,
         viewerURL: phoenixViewerURL(phoenix, projection.traceID), delivery: 'otlp' };

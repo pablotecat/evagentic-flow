@@ -8,7 +8,7 @@ import { createEngine } from './engine.mjs';
 import { commandMetadata, createStore, isTerminal } from './store.mjs';
 import { latestLifecycle, readRows, readSession, readTrace, readDeliverables } from './evidence.mjs';
 import { createEvaluationReader } from './evaluation.mjs';
-import { createPhoenix, phoenixTraceID, phoenixEligibility, projectPhoenixTrace,
+import { createPhoenix, phoenixEligibility, projectPhoenixTrace, projectionSpanIDs,
   sendPhoenixTrace, verifyPhoenixTrace, phoenixViewerURL } from './phoenix.mjs';
 
 const TERMINAL_PHASES = ['succeeded', 'failed', 'interrupted'];
@@ -745,8 +745,23 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       if (!isTerminal(execution) || execution.finishedAt === null) {
         return json(response, 200, { enabled: true, closed: false, trace: null });
       }
-      const traceID = phoenixTraceID(execution.id);
-      const query = await verifyPhoenixTrace(phoenixExporter, traceID);
+      if (!execution.sessionID) {
+        return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
+      }
+      const evidence = await readSession(config.captureDirectory, execution.sessionID);
+      if (!evidence.ok || evidence.recorderFailed) {
+        return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
+      }
+      const trace = await readTrace(config.captureDirectory, execution.sessionID, null);
+      if (!trace.ok) {
+        return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
+      }
+      const projection = projectPhoenixTrace({ execution, evidence, trace, phoenix: phoenixExporter });
+      if (!projection.ok) {
+        return json(response, 200, { enabled: true, closed: true, query: 'trace-not-verified', trace: null });
+      }
+      const traceID = projection.traceID;
+      const query = await verifyPhoenixTrace(phoenixExporter, traceID, projectionSpanIDs(projection));
       return json(response, 200, query.ok
         ? { enabled: true, closed: true, query: 'verified',
           trace: { traceID, viewerURL: phoenixViewerURL(phoenixExporter, traceID) } }
