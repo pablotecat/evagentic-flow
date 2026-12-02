@@ -1082,6 +1082,225 @@ test('el coste estimado y los tokens por modelo cuadran con el lector independie
       'the secondary model did not expose observed tokens and cost');
   });
 
+test('la proyección backend por modelo separa desconocido, ambiguo, fallido, ausente vs cero, exclusiones y reencuadre',
+  { timeout: 60000 }, async t => {
+    const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
+      ? join(process.env.LOCALAPPDATA, 'Temp/opencode') : tmpdir());
+    const root = await mkdtemp(join(temporary, 'webapp-models-projection-'));
+    const projectDirectory = join(root, 'project');
+    const captureDirectory = join(root, 'captures');
+    const dataDirectory = join(root, 'data');
+    await Promise.all([
+      mkdir(projectDirectory, { recursive: true }),
+      mkdir(captureDirectory, { recursive: true }),
+      mkdir(dataDirectory, { recursive: true }),
+    ]);
+    const captureID = '11111111-2222-4333-8444-555555555555';
+    const rootSessionID = 'ses_root_proj';
+    const childSessionID = 'ses_child_proj';
+    const otherSessionID = 'ses_other_proj';
+    const executionID = 'exec-models-projection';
+    let arrival = 0;
+    let clock = 1700000000000;
+    const tok = (input, output, reasoning = 0, read = 0, write = 0) => ({ input, output,
+      reasoning, cache: { read, write } });
+    const rows = [{
+      schemaVersion: 1, captureID, arrival: ++arrival, observedAt: clock, type: 'recorder.ready',
+      runtimeVersion: '2.1.2', sdkVersion: '2.1.2',
+      coverage: { replay: false, content: [], excluded: [], executionID: 'not-exposed',
+        ordering: 'arrival-is-not-causality' },
+    }];
+    const eventRow = (sessionID, messageID, type, extra = {}) => {
+      clock += 10;
+      const row = {
+        schemaVersion: 1, captureID, arrival: ++arrival, observedAt: clock, type,
+        source: 'opencode.event', eventID: `evt_${arrival}`, sourceTime: clock,
+        sourceSequence: arrival, sourceVersion: 1, sourceAggregateID: sessionID,
+        projectID: 'prj_synth', sessionID, executionID: null, messageID, ordinal: 0,
+        content: null, status: 'captured', omissions: [], redactions: [],
+        ...extra,
+      };
+      rows.push(row);
+    };
+    const stepStarted = (sessionID, messageID, model, extra = {}) => eventRow(sessionID, messageID,
+      'session.step.started', {
+        measurement: { kind: 'model-step', phase: 'started', model, startedAt: clock + 10,
+          tokens: null, costUSD: null, finish: null, error: null },
+        ...extra,
+      });
+    const stepEnded = (sessionID, messageID, tokens, costUSD, extra = {}) => eventRow(sessionID, messageID,
+      'session.step.ended', {
+        measurement: { kind: 'model-step', phase: 'ended', model: null, startedAt: null,
+          tokens, costUSD, finish: 'stop', error: null },
+        ...extra,
+      });
+    const stepFailed = (sessionID, messageID, tokens, costUSD, extra = {}) => eventRow(sessionID, messageID,
+      'session.step.failed', {
+        measurement: { kind: 'model-step', phase: 'failed', model: null, startedAt: null,
+          tokens, costUSD, finish: null,
+          error: { type: 'http-error', message: 'Synthetic step failure', status: 500 } },
+        ...extra,
+      });
+
+    const alpha = { providerID: 'synthetic', id: 'alpha' };
+    const zeroModel = { providerID: 'synthetic', id: 'zero' };
+    const microModel = { providerID: 'synthetic', id: 'micro' };
+    const absentModel = { providerID: 'synthetic', id: 'absent' };
+    const childModel = { providerID: 'synthetic', id: 'child' };
+    const otherModel = { providerID: 'synthetic', id: 'other' };
+
+    stepStarted(rootSessionID, 'msg_alpha_ok', alpha);
+    eventRow(rootSessionID, 'msg_alpha_ok', 'session.step.retried', {
+      retry: { kind: 'model', attempt: 1, at: clock + 50,
+        error: { type: 'rate-limit', message: 'Synthetic retry', status: 429 } },
+    });
+    stepStarted(rootSessionID, 'msg_alpha_ok', alpha);
+    stepEnded(rootSessionID, 'msg_alpha_ok', tok(100, 20, 1, 4, 2), 0.05);
+
+    stepStarted(rootSessionID, 'msg_alpha_fail_both', alpha);
+    stepFailed(rootSessionID, 'msg_alpha_fail_both', tok(25, 5), 0.01);
+
+    stepStarted(rootSessionID, 'msg_alpha_fail_tokens', alpha);
+    stepFailed(rootSessionID, 'msg_alpha_fail_tokens', tok(12, 3), null);
+
+    stepStarted(rootSessionID, 'msg_alpha_fail_none', alpha);
+    stepFailed(rootSessionID, 'msg_alpha_fail_none', null, null);
+
+    stepStarted(rootSessionID, 'msg_alpha_ambig', alpha);
+    stepEnded(rootSessionID, 'msg_alpha_ambig', tok(700, 70), 7);
+    stepEnded(rootSessionID, 'msg_alpha_ambig', tok(800, 80), 8);
+
+    stepStarted(rootSessionID, 'msg_zero', zeroModel);
+    stepEnded(rootSessionID, 'msg_zero', tok(10, 5), 0);
+
+    stepStarted(rootSessionID, 'msg_micro', microModel);
+    stepEnded(rootSessionID, 'msg_micro', tok(4, 1), 4e-7);
+
+    stepStarted(rootSessionID, 'msg_absent', absentModel);
+
+    stepStarted(rootSessionID, 'msg_unknown_conflict', alpha);
+    stepStarted(rootSessionID, 'msg_unknown_conflict', zeroModel);
+    stepEnded(rootSessionID, 'msg_unknown_conflict', tok(7, 3), 0.001);
+
+    eventRow(rootSessionID, 'msg_unknown_omitted', 'session.step.started', {
+      status: 'omitted', measurement: null,
+    });
+    stepEnded(rootSessionID, 'msg_unknown_omitted', tok(2, 1), 0.0005);
+
+    eventRow(rootSessionID, null, 'session.usage.updated', {
+      sourceVersion: null,
+      measurement: { kind: 'session-total', phase: 'updated', model: null, startedAt: null,
+        tokens: tok(9999, 999), costUSD: 99, finish: null, error: null },
+    });
+    eventRow(rootSessionID, null, 'session.compaction.ended', {
+      measurement: { kind: 'compaction', phase: 'ended', model: null, startedAt: null,
+        tokens: tok(500, 50), costUSD: 5, finish: null, error: null },
+    });
+
+    const childRelation = { parentSessionID: rootSessionID, agentID: 'synthetic-branch',
+      sessionObservedAt: clock, callID: null, toolName: null, childSessionID: null };
+    stepStarted(childSessionID, 'msg_child_ok', childModel, childRelation);
+    stepEnded(childSessionID, 'msg_child_ok', tok(30, 6), 0.003, childRelation);
+
+    stepStarted(otherSessionID, 'msg_other_ok', otherModel);
+    stepEnded(otherSessionID, 'msg_other_ok', tok(400, 40), 4);
+
+    await writeFile(join(captureDirectory, `${captureID}.jsonl`),
+      `${rows.map(row => JSON.stringify(row)).join('\n')}\n`);
+    await writeFile(join(dataDirectory, 'executions.json'), `${JSON.stringify({
+      version: 1,
+      executions: [{
+        id: executionID, requestKey: 'proj-models', project: projectDirectory,
+        status: 'succeeded', dispatch: 'admitted', createdAt: clock, dispatchedAt: clock,
+        finishedAt: clock, sessionID: rootSessionID, promptMessageID: 'msg_alpha_ok',
+        requestedAgent: null, requestedModel: null, requestedCommand: null,
+        knownAgent: null, knownAgentSource: null, knownModel: null, knownModelSource: null,
+        selectionObservedAt: null, stop: { requested: false, requestedAt: null },
+      }],
+    })}\n`);
+    const configPath = join(root, 'webapp.local.json');
+    await writeFile(configPath, JSON.stringify({
+      version: 1, opencodeURL: 'http://127.0.0.1:1', opencodePassword: 'synthetic-password',
+      projectDirectory, captureDirectory, dataDirectory,
+    }));
+    const app = await startApp({ configPath });
+    t.after(async () => {
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const rootTraceRes = await traceOf(app, executionID);
+    assert.equal(rootTraceRes.status, 200);
+    const rootTrace = rootTraceRes.body;
+    assert.equal(rootTrace.readable, true);
+
+    const readerRows = runReader({ captureDirectory }, rootSessionID, '--metrics');
+    const readerSteps = readerRows.filter(row => row.type === 'diagnostic.model-step');
+    assert.equal(rootTrace.metrics.steps.length, readerSteps.length);
+    assert.equal(rootTrace.metrics.measurements.length, 2,
+      'session-total and compaction measurements must stay visible outside model aggregates');
+
+    const byKey = new Map(rootTrace.metrics.models
+      .map(group => [group.model ? `${group.model.providerID}/${group.model.id}` : null, group]));
+    assert.deepEqual([...byKey.keys()], [
+      'synthetic/absent', 'synthetic/alpha', 'synthetic/child', 'synthetic/micro', 'synthetic/zero', null,
+    ], 'known models must be sorted, unknown last, and unrelated session excluded');
+
+    const alphaGroup = byKey.get('synthetic/alpha');
+    assert.equal(alphaGroup.steps.length, 5);
+    assert.deepEqual(alphaGroup.tokens, { value: tok(137, 28, 1, 4, 2), contributingSteps: 3, unknownSteps: 1 });
+    assert.equal(alphaGroup.costUSD.contributingSteps, 2);
+    assert.equal(alphaGroup.costUSD.unknownSteps, 2);
+    assert.ok(Math.abs(alphaGroup.costUSD.value - 0.06) < 1e-12);
+    assert.equal(alphaGroup.ambiguousSteps, 1);
+    assert.equal(alphaGroup.failedWithConsumption, 2);
+    const alphaStepRoles = new Map(alphaGroup.steps.map(step => [step.messageID, step]));
+    assert.equal(alphaStepRoles.get('msg_alpha_ambig').outcome, 'ambiguous');
+    assert.equal(alphaStepRoles.get('msg_alpha_ambig').tokensObserved, false);
+    assert.equal(alphaStepRoles.get('msg_alpha_ambig').costObserved, false);
+    assert.equal(alphaStepRoles.get('msg_alpha_fail_tokens').outcome, 'failed');
+    assert.equal(alphaStepRoles.get('msg_alpha_fail_tokens').tokensObserved, true);
+    assert.equal(alphaStepRoles.get('msg_alpha_fail_tokens').costObserved, false);
+    assert.equal(alphaStepRoles.get('msg_alpha_fail_none').outcome, 'failed');
+    assert.equal(alphaStepRoles.get('msg_alpha_fail_none').tokensObserved, false);
+    assert.equal(alphaStepRoles.get('msg_alpha_fail_none').costObserved, false);
+
+    const zeroGroup = byKey.get('synthetic/zero');
+    assert.deepEqual(zeroGroup.tokens, { value: tok(10, 5), contributingSteps: 1, unknownSteps: 0 });
+    assert.deepEqual(zeroGroup.costUSD, { value: 0, contributingSteps: 1, unknownSteps: 0 });
+
+    const microGroup = byKey.get('synthetic/micro');
+    assert.deepEqual(microGroup.tokens, { value: tok(4, 1), contributingSteps: 1, unknownSteps: 0 });
+    assert.equal(microGroup.costUSD.value, 4e-7);
+    assert.ok(microGroup.costUSD.value > 0 && microGroup.costUSD.value < 5e-7);
+
+    const absentGroup = byKey.get('synthetic/absent');
+    assert.deepEqual(absentGroup.tokens, { value: null, contributingSteps: 0, unknownSteps: 1 });
+    assert.deepEqual(absentGroup.costUSD, { value: null, contributingSteps: 0, unknownSteps: 1 });
+    assert.equal(absentGroup.ambiguousSteps, 0);
+    assert.equal(absentGroup.failedWithConsumption, 0);
+
+    const unknownGroup = byKey.get(null);
+    assert.equal(unknownGroup.steps.length, 2);
+    assert.deepEqual(unknownGroup.tokens, { value: tok(9, 4), contributingSteps: 2, unknownSteps: 0 });
+    assert.ok(Math.abs(unknownGroup.costUSD.value - 0.0015) < 1e-12);
+
+    const childTraceRes = await traceOf(app, executionID, childSessionID);
+    assert.equal(childTraceRes.status, 200);
+    const childTrace = childTraceRes.body;
+    const childReaderSteps = runReader({ captureDirectory }, childSessionID, '--metrics')
+      .filter(row => row.type === 'diagnostic.model-step');
+    assert.equal(childTrace.metrics.steps.length, childReaderSteps.length);
+    assert.equal(childTrace.metrics.models.length, 1);
+    assert.deepEqual(childTrace.metrics.models[0].model, childModel);
+    assert.deepEqual(childTrace.metrics.models[0].tokens, { value: tok(30, 6), contributingSteps: 1, unknownSteps: 0 });
+    assert.deepEqual(childTrace.metrics.models[0].costUSD, { value: 0.003, contributingSteps: 1, unknownSteps: 0 });
+
+    const unrelatedRes = await traceOf(app, executionID, otherSessionID);
+    assert.equal(unrelatedRes.status, 404);
+    assert.equal(unrelatedRes.body.error, 'session-not-in-execution');
+  });
+
 test('la traza mantiene desconocidas una llamada sin desenlace y una relación sin llamada observada',
   { timeout: 480000 }, async t => {
     const instance = await fixture(t, { simulation: true, syntheticTools: true,

@@ -43,29 +43,44 @@ sustituye las decisiones del
 
 ## Frontera de pruebas
 
-- `test/webapp.test.mjs` añade #53: una ejecución real con dos modelos sintéticos (el agente
-  delegado configura un segundo modelo con tarifa propia) cuyos pasos informan tokens y coste;
-  contraste de `metrics.models` con el lector independiente `--metrics` en proceso aparte —
-  agrupación, orden con desconocido al final, sumas por categoría y coste, recuentos y
-  referencias por índice — y verificación de que ambos modelos exponen cifras observadas.
+- `test/webapp.test.mjs` añade dos pruebas para #53:
+  - Una ejecución en instancia real de OpenCode con dos modelos sintéticos (el agente delegado
+    configura un segundo modelo con tarifa propia) cuyos pasos informan tokens y coste; contraste
+    de `metrics.models` con el lector independiente `--metrics` en proceso aparte — agrupación,
+    orden con desconocido al final, sumas por categoría y coste, recuentos y referencias por
+    índice — y verificación de que ambos modelos exponen cifras observadas.
+  - Una prueba determinista de la proyección real backend (`startApp` + `GET /api/executions/{id}/trace`
+    y `?session=` contrastado con `scripts/inspect.mjs --metrics`) sobre un diario JSONL sintético
+    válido v1 en directorio temporal aislado: modelo desconocido (despacho omitido y modelos de
+    despacho contradictorios), paso ambiguo excluido, pasos fallidos (con tokens y coste, sólo con
+    tokens, y sin consumo), ausente vs cero informado vs coste positivo `< 5e-7`, exclusión de
+    acumulados de sesión, compactación y reintentos/despachos duplicados, y reencuadre acreditado
+    al subárbol de una sesión hija (rechazando sesiones ajenas con 404).
 - `test/browser-ui.test.mjs` añade #53: render puro con fixtures de la frontera pública
-  `/api/executions/{id}/trace` — dos modelos y un desconocido aparte, ausencia distinta de
-  cero informado, paso ambiguo excluido, paso fallido con consumo observado conservado,
-  composición identificable por mensaje con su papel en el agregado, rótulos de estimación de
-  OpenCode y tokens normalizados, y acumulados de sesión/compactación sin mezclar.
+  `/api/executions/{id}/trace` — modelos ordenados y desconocido aparte, ausencia agregada
+  (todos los campos en «desconocido»), cero informado frente a coste positivo `< 5e-7` sin
+  redondear a cero, paso ambiguo excluido, composición separando cobertura de tokens y coste de
+  forma independiente (incluido el papel de pasos fallidos), rótulos de estimación de OpenCode y
+  tokens normalizados, exclusión de columnas dinámicas ajenas al agregado v1 y no mezcla de
+  acumulados de sesión ni compactación.
 - El proveedor HTTP sintético (`postman/mocks/synthetic-model/default.js`) admite el segundo
-  identificador de modelo y una rama de delegación con uso informado por hijo, marcador
-  `SYNTHETIC_USAGE_TREE`; `test/support/instance.mjs` expone la opción `secondaryModel` para
-  configurar ese modelo secundario con su tarifa. Ningún flujo existente cambia.
+  identificador de modelo (eco del modelo solicitado en la respuesta) y una rama de delegación
+  con uso informado por hijo, marcador `SYNTHETIC_USAGE_TREE`; `test/support/instance.mjs` expone
+  la opción `secondaryModel` para configurar ese modelo secundario con su tarifa. Ningún flujo
+  existente cambia.
 
 ## Límites
 
 - El agregado por modelo no descompone los pasos de un modelo por agente ni por sesión: es la
   cifra del modelo en el alcance consultado; el desglose fino sigue en la tabla por paso.
+- El contrato de agregado v1 cubre las cinco categorías base de tokens (entrada, salida,
+  razonamiento, caché lectura y caché escritura) y tolera objetos de tokens parciales sin
+  fabricar ceros.
 - El coste del runtime sólo existe cuando el proveedor informa uso y el modelo tiene tarifa
   configurada; sin tarifa el coste de ese modelo permanece ausente, no cero, aunque los tokens
   se sumen.
-- La ausencia determinista de consumo (paso abierto o sin medición del proveedor) no siempre es
-  reproducible en la instancia real: esa distinción se comprueba en la frontera UI con
-  fixtures, mientras la instancia real ejercita paridad, dos modelos, consumo fallido conservado
-  y tarifas distintas.
+- La instancia real de OpenCode ejercita la paridad con el lector independiente, dos modelos y
+  tarifas distintas; los escenarios no deterministas en runtime (modelo desconocido, paso ambiguo,
+  consumo fallido parcial o conservado, ausencia agregada, cero informado, importe `< 5e-7`,
+  exclusión de acumulados/compactación y reencuadre) se prueban en el backend real sobre un diario
+  JSONL sintético controlado y en la frontera UI con fixtures.

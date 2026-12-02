@@ -226,28 +226,34 @@ const traceDiagnostics = (metrics, tools, coverage) => {
   };
 };
 
-const emptyTokenSum = () => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } });
+const finiteNumber = value => typeof value === 'number' && Number.isFinite(value);
+
+const emptyTokenSum = () => ({ input: null, output: null, reasoning: null, cache: { read: null, write: null } });
+
+const addFinite = (sum, value) => (finiteNumber(value) ? (sum ?? 0) + value : sum);
 
 const addTokenSum = (sum, value) => {
-  sum.input += value.input;
-  sum.output += value.output;
-  sum.reasoning += value.reasoning;
-  sum.cache.read += value.cache.read;
-  sum.cache.write += value.cache.write;
+  sum.input = addFinite(sum.input, value.input);
+  sum.output = addFinite(sum.output, value.output);
+  sum.reasoning = addFinite(sum.reasoning, value.reasoning);
+  sum.cache.read = addFinite(sum.cache.read, value.cache?.read);
+  sum.cache.write = addFinite(sum.cache.write, value.cache?.write);
 };
+
+const hasObservedTokens = value => value !== null && typeof value === 'object'
+  && [value.input, value.output, value.reasoning, value.cache?.read, value.cache?.write].some(finiteNumber);
 
 function modelUsage(steps) {
   const groups = new Map();
-  const groupKey = model => (model === null ? '\u0000desconocido'
-    : JSON.stringify([model.providerID, model.id]));
+  const groupKey = model => (model === null ? null : JSON.stringify([model.providerID, model.id]));
   for (const [index, step] of steps.entries()) {
     const model = step.model?.value ?? null;
     const key = groupKey(model);
     if (!groups.has(key)) groups.set(key, { model, steps: [], tokens: null, costUSD: null });
     const group = groups.get(key);
     const ambiguous = step.outcome === 'ambiguous';
-    const tokensObserved = !ambiguous && step.tokens?.value != null;
-    const costObserved = !ambiguous && step.costUSD?.value != null;
+    const tokensObserved = !ambiguous && hasObservedTokens(step.tokens?.value ?? null);
+    const costObserved = !ambiguous && finiteNumber(step.costUSD?.value);
     group.steps.push({ index, sessionID: step.sessionID, messageID: step.messageID ?? null,
       outcome: step.outcome, tokensObserved, costObserved });
     if (tokensObserved) {

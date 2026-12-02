@@ -2152,11 +2152,13 @@ const usageStep = (index, model, overrides = {}) => ({
 const usageFixture = () => {
   const alpha = { providerID: 'synthetic', id: 'alpha' };
   const beta = { providerID: 'synthetic', id: 'beta' };
+  const micro = { providerID: 'synthetic', id: 'micro' };
+  const absent = { providerID: 'synthetic', id: 'absent' };
   const missingTokens = { ...metric(null, null, 'model-step'),
     basis: 'runtime-normalized-unverified', providerReported: null };
   const missingCost = { ...metric(null, null, 'model-step'), basis: 'runtime-estimate-not-invoice' };
   return [
-    usageStep(0, alpha, { tokens: usageStepMetric(usageTokens(100, 20, 0, 4, 2), 'tokens'),
+    usageStep(0, alpha, { tokens: usageStepMetric({ ...usageTokens(100, 20, 0, 4, 2), audio: 9 }, 'tokens'),
       costUSD: usageStepMetric(0.05, 'cost') }),
     usageStep(1, alpha, { tokens: usageStepMetric(usageTokens(50, 10, 1), 'tokens'),
       costUSD: usageStepMetric(0.02, 'cost') }),
@@ -2165,14 +2167,18 @@ const usageFixture = () => {
     usageStep(3, null, { tokens: usageStepMetric(usageTokens(7, 3), 'tokens'),
       costUSD: usageStepMetric(0.001, 'cost') }),
     usageStep(4, alpha, { tokens: usageStepMetric(usageTokens(25, 5), 'tokens'),
-      costUSD: usageStepMetric(0.01, 'cost'), outcome: 'failed', state: 'failed', finish: null,
-      error: { type: 'http-error', message: 'fallo sintético con consumo observado', status: 500 } }),
+      costUSD: missingCost, outcome: 'failed', state: 'failed', finish: null,
+      error: { type: 'http-error', message: 'fallo sintético con tokens sin coste', status: 500 } }),
     usageStep(5, alpha, { tokens: missingTokens, costUSD: missingCost,
       outcome: 'failed', state: 'failed', finish: null,
       error: { type: 'http-error', message: 'fallo sintético sin consumo', status: 503 } }),
     usageStep(6, alpha, { tokens: missingTokens, costUSD: missingCost, outcome: 'ambiguous',
       state: 'ambiguous', finish: null, omissions: ['multiple-step-results-not-collapsed'] }),
     usageStep(7, beta, { tokens: missingTokens, costUSD: missingCost, outcome: 'not-observed',
+      state: null, finish: null, startedAt: null, endedAt: null, elapsedMs: null }),
+    usageStep(8, micro, { tokens: usageStepMetric(usageTokens(4, 1), 'tokens'),
+      costUSD: usageStepMetric(4e-7, 'cost') }),
+    usageStep(9, absent, { tokens: missingTokens, costUSD: missingCost, outcome: 'not-observed',
       state: null, finish: null, startedAt: null, endedAt: null, elapsedMs: null }),
   ];
 };
@@ -2182,12 +2188,20 @@ const usageModelStep = (index, outcome, tokensObserved, costObserved) =>
 
 const usageModels = () => [
   {
+    model: { providerID: 'synthetic', id: 'absent' },
+    steps: [usageModelStep(9, 'not-observed', false, false)],
+    tokens: { value: null, contributingSteps: 0, unknownSteps: 1 },
+    costUSD: { value: null, contributingSteps: 0, unknownSteps: 1 },
+    ambiguousSteps: 0,
+    failedWithConsumption: 0,
+  },
+  {
     model: { providerID: 'synthetic', id: 'alpha' },
     steps: [usageModelStep(0, 'ended', true, true), usageModelStep(1, 'ended', true, true),
-      usageModelStep(4, 'failed', true, true), usageModelStep(5, 'failed', false, false),
+      usageModelStep(4, 'failed', true, false), usageModelStep(5, 'failed', false, false),
       usageModelStep(6, 'ambiguous', false, false)],
     tokens: { value: usageTokens(175, 35, 1, 4, 2), contributingSteps: 3, unknownSteps: 1 },
-    costUSD: { value: 0.08, contributingSteps: 3, unknownSteps: 1 },
+    costUSD: { value: 0.07, contributingSteps: 2, unknownSteps: 2 },
     ambiguousSteps: 1,
     failedWithConsumption: 1,
   },
@@ -2196,6 +2210,14 @@ const usageModels = () => [
     steps: [usageModelStep(2, 'ended', true, true), usageModelStep(7, 'not-observed', false, false)],
     tokens: { value: usageTokens(10, 5), contributingSteps: 1, unknownSteps: 1 },
     costUSD: { value: 0, contributingSteps: 1, unknownSteps: 1 },
+    ambiguousSteps: 0,
+    failedWithConsumption: 0,
+  },
+  {
+    model: { providerID: 'synthetic', id: 'micro' },
+    steps: [usageModelStep(8, 'ended', true, true)],
+    tokens: { value: usageTokens(4, 1), contributingSteps: 1, unknownSteps: 0 },
+    costUSD: { value: 4e-7, contributingSteps: 1, unknownSteps: 0 },
     ambiguousSteps: 0,
     failedWithConsumption: 0,
   },
@@ -2246,31 +2268,51 @@ test('UI: coste estimado y tokens por modelo con desconocido aparte, ceros infor
     await page.waitForFunction(() => document.querySelector('#traza-tab-metrics')?.getAttribute('aria-selected') === 'true');
     await page.locator('table[data-metrics-models]').waitFor();
 
+    const modelHeaders = await page.locator('table[data-metrics-models] thead th').allInnerTexts();
+    assert.ok(!modelHeaders.includes('audio'),
+      'per-model aggregate table must stay on the v1 base token columns');
+
     const rows = page.locator('[data-model-usage-row]');
-    assert.equal(await rows.count(), 3, 'the models view grouped an unexpected number of models');
+    assert.equal(await rows.count(), 5, 'the models view grouped an unexpected number of models');
     assert.deepEqual(await rows.locator('[data-model-usage-label]').allInnerTexts(),
-      ['synthetic/alpha', 'synthetic/beta', 'desconocido'],
+      ['synthetic/absent', 'synthetic/alpha', 'synthetic/beta', 'synthetic/micro', 'desconocido'],
       'the unknown model must stay apart and known models must be sorted');
-    const alphaRow = rows.nth(0);
+
+    const absentRow = rows.nth(0);
+    for (const column of ['input', 'output', 'reasoning', 'cache.read', 'cache.write']) {
+      assert.equal(await absentRow.locator(`[data-usage-token="${column}"]`).innerText(), 'desconocido');
+    }
+    assert.equal(await absentRow.locator('[data-model-usage-cost]').innerText(), 'desconocido');
+    assert.ok((await absentRow.locator('[data-model-usage-composition]').innerText())
+      .includes('1 paso · tokens: 0 con dato, 1 sin dato · coste: 0 con dato, 1 sin dato · 0 ambiguos excluidos · 0 fallidos con consumo observado'));
+
+    const alphaRow = rows.nth(1);
     assert.equal(await alphaRow.locator('[data-usage-token="input"]').innerText(), '175');
     assert.equal(await alphaRow.locator('[data-usage-token="output"]').innerText(), '35');
     assert.equal(await alphaRow.locator('[data-usage-token="reasoning"]').innerText(), '1');
     assert.equal(await alphaRow.locator('[data-usage-token="cache.read"]').innerText(), '4');
     assert.equal(await alphaRow.locator('[data-usage-token="cache.write"]').innerText(), '2');
-    assert.equal(await alphaRow.locator('[data-model-usage-cost]').innerText(), '0.08 USD');
+    assert.equal(await alphaRow.locator('[data-model-usage-cost]').innerText(), '0.07 USD');
     assert.ok((await alphaRow.locator('[data-model-usage-composition]').innerText())
-      .includes('5 pasos · 3 componen las cifras · 1 sin consumo informado · 1 ambiguo excluido · 1 fallido con consumo observado'),
-      'the alpha composition did not expose kept failed consumption, absence and excluded ambiguity');
+      .includes('5 pasos · tokens: 3 con dato, 1 sin dato · coste: 2 con dato, 2 sin dato · 1 ambiguo excluido · 1 fallido con consumo observado'),
+      'the alpha composition must report token and cost coverage independently');
 
-    const betaRow = rows.nth(1);
+    const betaRow = rows.nth(2);
     assert.equal(await betaRow.locator('[data-usage-token="input"]').innerText(), '10');
     assert.equal(await betaRow.locator('[data-model-usage-cost]').innerText(), '0 USD');
     assert.ok(!(await betaRow.locator('[data-model-usage-cost]').innerText()).includes('desconocido'),
       'a reported zero cost must not render as unknown');
     assert.ok((await betaRow.locator('[data-model-usage-composition]').innerText())
-      .includes('2 pasos · 1 componen las cifras · 1 sin consumo informado'));
+      .includes('2 pasos · tokens: 1 con dato, 1 sin dato · coste: 1 con dato, 1 sin dato'));
 
-    const unknownRow = rows.nth(2);
+    const microRow = rows.nth(3);
+    assert.equal(await microRow.locator('[data-usage-token="input"]').innerText(), '4');
+    const microCost = await microRow.locator('[data-model-usage-cost]').innerText();
+    assert.equal(microCost, '4e-7 USD', 'a positive cost below 5e-7 must not round to 0 USD');
+    assert.notEqual(microCost, '0 USD');
+    assert.notEqual(microCost, 'desconocido');
+
+    const unknownRow = rows.nth(4);
     assert.equal(await unknownRow.locator('[data-usage-token="input"]').innerText(), '7');
     assert.equal(await unknownRow.locator('[data-model-usage-cost]').innerText(), '0.001 USD');
 
@@ -2286,16 +2328,20 @@ test('UI: coste estimado y tokens por modelo con desconocido aparte, ceros infor
     assert.ok(notices.includes('no se suman a los pasos'));
     assert.ok(notices.includes('no añaden consumo'));
 
-    await page.locator('details[data-model-usage-details] summary').nth(0).click();
-    const detailsText = await page.locator('details[data-model-usage-details]').nth(0).innerText();
+    const alphaDetails = page.locator('details[data-model-usage-details]').nth(1);
+    assert.ok((await alphaDetails.locator('summary').innerText()).includes('tokens: 3 · coste: 2 (0.07 USD)'));
+    await alphaDetails.locator('summary').click();
+    const detailsText = await alphaDetails.innerText();
     assert.ok(detailsText.includes('msg_m0'));
+    assert.ok(detailsText.includes('incluido en tokens y coste'));
     assert.ok(detailsText.includes('msg_m4'));
-    assert.ok(detailsText.includes('fallido incluido con consumo observado'));
+    assert.ok(detailsText.includes('fallido incluido en tokens'));
+    assert.ok(!detailsText.includes('fallido incluido en tokens y coste'));
     assert.ok(detailsText.includes('msg_m5'));
     assert.ok(detailsText.includes('sin consumo informado'));
     assert.ok(detailsText.includes('msg_m6'));
     assert.ok(detailsText.includes('ambiguo excluido del agregado'));
-    assert.equal(await page.locator('details[data-model-usage-details] summary').count(), 3);
+    assert.equal(await page.locator('details[data-model-usage-details] summary').count(), 5);
   });
 
 const skillFixture = id => ({

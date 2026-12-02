@@ -40,7 +40,7 @@ http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ error: { message: 'Synthetic agent failure', type: 'invalid_request_error' } }));
   }
   const text = 'Respuesta autorizada. clave synthetic-secret-42.';
-  const base = { id: 'chatcmpl-synthetic', created: 1, model: 'synthetic' };
+  const base = { id: 'chatcmpl-synthetic', created: 1, model: body.model };
   if (!body.stream) {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ ...base, object: 'chat.completion',

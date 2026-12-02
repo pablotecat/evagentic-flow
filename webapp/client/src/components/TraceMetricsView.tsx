@@ -50,7 +50,9 @@ const tokensPresent = (metric: { value: TokenCounts | null }): TokenCounts | nul
 const tokenValue = (value: TokenCounts | null, key: string): number | null => {
   if (value === null) return null;
   if (key.startsWith('cache.')) {
-    const nested = (value.cache as Record<string, unknown>)[key.slice('cache.'.length)];
+    const cache = value.cache;
+    if (!cache || typeof cache !== 'object') return null;
+    const nested = (cache as Record<string, unknown>)[key.slice('cache.'.length)];
     return typeof nested === 'number' ? nested : null;
   }
   const direct = (value as unknown as Record<string, unknown>)[key];
@@ -64,8 +66,10 @@ const extraTokenColumns = (steps: ModelStep[]): TokenColumn[] => {
     if (value === null) continue;
     for (const key of Object.keys(value)) {
       if (key === 'cache') {
-        for (const nested of Object.keys(value.cache)) {
-          if (nested !== 'read' && nested !== 'write') extras.add(`cache.${nested}`);
+        if (value.cache && typeof value.cache === 'object') {
+          for (const nested of Object.keys(value.cache)) {
+            if (nested !== 'read' && nested !== 'write') extras.add(`cache.${nested}`);
+          }
         }
       } else if (!['input', 'output', 'reasoning'].includes(key)) extras.add(key);
     }
@@ -84,8 +88,10 @@ const metricProvenance = (metric: TokensOrCost): string => `estado: ${metric.sta
 
 type TokensOrCost = CostMetric | { value: TokenCounts | null; status: string; source: string | null; scope: string; basis?: string };
 
-const costCell = (metric: CostMetric): string =>
-  metric.value === null || metric.value === undefined ? 'desconocido' : `${metric.value} USD`;
+const formatCostUSD = (value: number | null | undefined): string =>
+  value === null || value === undefined ? 'desconocido' : `${value} USD`;
+
+const costCell = (metric: CostMetric): string => formatCostUSD(metric.value);
 
 const stepOutcomeLabel = (outcome: string): string =>
   STEP_OUTCOME_LABELS[outcome] ?? outcome ?? 'desconocido';
@@ -129,25 +135,24 @@ const tokenCells = (
 const usageModelLabel = (group: ModelUsage): string => group.model === null
   ? 'desconocido' : `${group.model.providerID}/${group.model.id}`;
 
-const usageCostCell = (value: number | null): string =>
-  value === null || value === undefined ? 'desconocido' : `${Math.round(value * 1e6) / 1e6} USD`;
+const countLabel = (count: number, singular: string, plural: string): string =>
+  `${count} ${count === 1 ? singular : plural}`;
 
 const usageComposition = (group: ModelUsage): string =>
-  `${group.steps.length} pasos · ${group.tokens.contributingSteps} componen las cifras`
-  + ` · ${group.tokens.unknownSteps} sin consumo informado`
-  + ` · ${group.ambiguousSteps} ambiguo excluido`
-  + ` · ${group.failedWithConsumption} fallido con consumo observado`;
+  `${countLabel(group.steps.length, 'paso', 'pasos')}`
+  + ` · tokens: ${group.tokens.contributingSteps} con dato, ${group.tokens.unknownSteps} sin dato`
+  + ` · coste: ${group.costUSD.contributingSteps} con dato, ${group.costUSD.unknownSteps} sin dato`
+  + ` · ${countLabel(group.ambiguousSteps, 'ambiguo excluido', 'ambiguos excluidos')}`
+  + ` · ${countLabel(group.failedWithConsumption, 'fallido con consumo observado', 'fallidos con consumo observado')}`;
 
 const usageStepRole = (step: ModelUsageStep): string => {
   if (step.outcome === 'ambiguous') return 'ambiguo excluido del agregado';
-  if (step.outcome === 'failed' && (step.tokensObserved || step.costObserved)) {
-    return 'fallido incluido con consumo observado';
-  }
   if (!step.tokensObserved && !step.costObserved) return 'sin consumo informado';
   const included = [
     ...step.tokensObserved ? ['tokens'] : [],
     ...step.costObserved ? ['coste'] : [],
   ].join(' y ');
+  if (step.outcome === 'failed') return `fallido incluido en ${included}`;
   return `incluido en ${included}`;
 };
 
@@ -210,7 +215,7 @@ export function TraceMetricsView({ trace }: Props) {
                   <tr>
                     <th className={cellClass}>Modelo</th>
                     <th className={cellClass}>Pasos</th>
-                    {tokenColumns.map(column => (
+                    {BASE_TOKEN_COLUMNS.map(column => (
                       <th key={column.key} className={cellClass}>{column.label}</th>
                     ))}
                     <th className={cellClass}>Coste (USD, estimación de OpenCode)</th>
@@ -222,7 +227,7 @@ export function TraceMetricsView({ trace }: Props) {
                     <tr key={usageKeys[index]} data-model-usage-row data-model-value={usageModelLabel(group)}>
                       <td className={cellClass} data-model-usage-label>{usageModelLabel(group)}</td>
                       <td className={`${cellClass} font-mono`}>{group.steps.length}</td>
-                      {tokenColumns.map(column => (
+                      {BASE_TOKEN_COLUMNS.map(column => (
                         <td
                           key={column.key}
                           className={`${cellClass} font-mono`}
@@ -232,7 +237,7 @@ export function TraceMetricsView({ trace }: Props) {
                         </td>
                       ))}
                       <td className={`${cellClass} font-mono`} data-model-usage-cost>
-                        {usageCostCell(group.costUSD.value)}
+                        {formatCostUSD(group.costUSD.value)}
                       </td>
                       <td className={cellClass} data-model-usage-composition>
                         {usageComposition(group)}
@@ -247,8 +252,8 @@ export function TraceMetricsView({ trace }: Props) {
                 <li key={usageKeys[index]}>
                   <details data-model-usage-details className="rounded-lg border border-slate-200 dark:border-slate-800">
                     <summary className="cursor-pointer select-none px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100">
-                      Modelo {usageModelLabel(group)} · {group.steps.length} pasos ·{' '}
-                      {group.tokens.contributingSteps} con consumo · coste {usageCostCell(group.costUSD.value)}
+                      Modelo {usageModelLabel(group)} · {countLabel(group.steps.length, 'paso', 'pasos')} ·{' '}
+                      tokens: {group.tokens.contributingSteps} · coste: {group.costUSD.contributingSteps} ({formatCostUSD(group.costUSD.value)})
                     </summary>
                     <ul className="space-y-0.5 p-2 pl-3 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
                       {group.steps.map(step => (
