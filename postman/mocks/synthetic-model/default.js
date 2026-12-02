@@ -16,7 +16,7 @@ http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ error: 'Outside the synthetic contract' }));
   }
   const body = req.body;
-  if (body?.model !== 'synthetic' || !Array.isArray(body.messages)) {
+  if ((body?.model !== 'synthetic' && body?.model !== 'secondary') || !Array.isArray(body.messages)) {
     res.writeHead(400, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ error: 'Expected synthetic chat messages' }));
   }
@@ -130,6 +130,14 @@ http.createServer(async (req, res) => {
           { text: 'synthetic-unknown-payload-secret' }) } : {}),
         work: 'Authorized synthetic-secret-42', escaped: 'synthetic-escaped-"credential"', nested: { password: 'synthetic-input-password',
           authorization: 'synthetic-input-authorization', headers: { 'X-Api-Key': 'synthetic-x-api-key' } } } }) } }] });
+    send({}, 'tool_calls');
+    return res.end('data: [DONE]\n\n');
+  }
+  if (delegate && input.includes('SYNTHETIC_USAGE_TREE') && !body.messages.some(message => message.role === 'tool')) {
+    send({ role: 'assistant', tool_calls: [0, 1].map(index => ({ index,
+      id: `call_synthetic_usage_${index}`, type: 'function', function: { name: delegate.function.name,
+        arguments: JSON.stringify({ agent: 'synthetic-branch', description: 'Synthetic usage tree child',
+          prompt: 'SYNTHETIC_USAGE_B delegated child synthetic-secret-42', background: true }) } })) });
     send({}, 'tool_calls');
     return res.end('data: [DONE]\n\n');
   }

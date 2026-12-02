@@ -211,11 +211,13 @@ const traceSkills = (scoped, reference) => {
 
 const traceDiagnostics = (metrics, tools, coverage) => {
   const ofType = type => metrics.rows.filter(row => row.type === type);
+  const steps = ofType('diagnostic.model-step');
   return {
     timeline: { intervals: ofType('diagnostic.execution-interval'), waits: ofType('diagnostic.wait') },
     tools: { attempts: tools.rows },
     metrics: {
-      steps: ofType('diagnostic.model-step'),
+      steps,
+      models: modelUsage(steps),
       measurements: ofType('diagnostic.measurement'),
       pendingInbox: ofType('diagnostic.pending-inbox'),
       coverage: metrics.rows.find(row => row.type === 'diagnostic.metric-coverage') ?? null,
@@ -223,6 +225,60 @@ const traceDiagnostics = (metrics, tools, coverage) => {
     captureDiagnostics: coverage.rows.find(row => row.type === 'diagnostic.capture-coverage') ?? null,
   };
 };
+
+const emptyTokenSum = () => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } });
+
+const addTokenSum = (sum, value) => {
+  sum.input += value.input;
+  sum.output += value.output;
+  sum.reasoning += value.reasoning;
+  sum.cache.read += value.cache.read;
+  sum.cache.write += value.cache.write;
+};
+
+function modelUsage(steps) {
+  const groups = new Map();
+  const groupKey = model => (model === null ? '\u0000desconocido'
+    : JSON.stringify([model.providerID, model.id]));
+  for (const [index, step] of steps.entries()) {
+    const model = step.model?.value ?? null;
+    const key = groupKey(model);
+    if (!groups.has(key)) groups.set(key, { model, steps: [], tokens: null, costUSD: null });
+    const group = groups.get(key);
+    const ambiguous = step.outcome === 'ambiguous';
+    const tokensObserved = !ambiguous && step.tokens?.value != null;
+    const costObserved = !ambiguous && step.costUSD?.value != null;
+    group.steps.push({ index, sessionID: step.sessionID, messageID: step.messageID ?? null,
+      outcome: step.outcome, tokensObserved, costObserved });
+    if (tokensObserved) {
+      group.tokens ??= emptyTokenSum();
+      addTokenSum(group.tokens, step.tokens.value);
+    }
+    if (costObserved) group.costUSD = (group.costUSD ?? 0) + step.costUSD.value;
+  }
+  const label = model => `${model.providerID}/${model.id}`;
+  return [...groups.values()].map(group => ({
+    model: group.model,
+    steps: group.steps,
+    tokens: {
+      value: group.tokens,
+      contributingSteps: group.steps.filter(step => step.tokensObserved).length,
+      unknownSteps: group.steps.filter(step => !step.tokensObserved && step.outcome !== 'ambiguous').length,
+    },
+    costUSD: {
+      value: group.costUSD,
+      contributingSteps: group.steps.filter(step => step.costObserved).length,
+      unknownSteps: group.steps.filter(step => !step.costObserved && step.outcome !== 'ambiguous').length,
+    },
+    ambiguousSteps: group.steps.filter(step => step.outcome === 'ambiguous').length,
+    failedWithConsumption: group.steps
+      .filter(step => step.outcome === 'failed' && (step.tokensObserved || step.costObserved)).length,
+  })).sort((a, b) => {
+    if (a.model === null) return b.model === null ? 0 : 1;
+    if (b.model === null) return -1;
+    return label(a.model) < label(b.model) ? -1 : label(a.model) > label(b.model) ? 1 : 0;
+  });
+}
 
 const resolveSelection = async (captureDirectory, rootSessionID, requestedSessionID) => {
   if (requestedSessionID !== null && (typeof requestedSessionID !== 'string' || !requestedSessionID

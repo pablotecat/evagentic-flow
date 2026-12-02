@@ -1,6 +1,8 @@
 import type {
   CostMetric,
   ModelStep,
+  ModelUsage,
+  ModelUsageStep,
   TokenCounts,
   TraceMeasurement,
   TraceResponse,
@@ -124,6 +126,34 @@ const tokenCells = (
   </td>
 ));
 
+const usageModelLabel = (group: ModelUsage): string => group.model === null
+  ? 'desconocido' : `${group.model.providerID}/${group.model.id}`;
+
+const usageCostCell = (value: number | null): string =>
+  value === null || value === undefined ? 'desconocido' : `${Math.round(value * 1e6) / 1e6} USD`;
+
+const usageComposition = (group: ModelUsage): string =>
+  `${group.steps.length} pasos · ${group.tokens.contributingSteps} componen las cifras`
+  + ` · ${group.tokens.unknownSteps} sin consumo informado`
+  + ` · ${group.ambiguousSteps} ambiguo excluido`
+  + ` · ${group.failedWithConsumption} fallido con consumo observado`;
+
+const usageStepRole = (step: ModelUsageStep): string => {
+  if (step.outcome === 'ambiguous') return 'ambiguo excluido del agregado';
+  if (step.outcome === 'failed' && (step.tokensObserved || step.costObserved)) {
+    return 'fallido incluido con consumo observado';
+  }
+  if (!step.tokensObserved && !step.costObserved) return 'sin consumo informado';
+  const included = [
+    ...step.tokensObserved ? ['tokens'] : [],
+    ...step.costObserved ? ['coste'] : [],
+  ].join(' y ');
+  return `incluido en ${included}`;
+};
+
+const usageStepLabel = (step: ModelUsageStep): string =>
+  `sesión ${step.sessionID} · mensaje ${step.messageID ?? 'desconocido'}`;
+
 export function TraceMetricsView({ trace }: Props) {
   const metrics = trace.metrics;
   const steps = metrics.steps ?? [];
@@ -136,6 +166,8 @@ export function TraceMetricsView({ trace }: Props) {
     const ref = firstEvidence ? `${firstEvidence.captureID}:${firstEvidence.arrival}` : 'sin-evidencia';
     return `${step.sessionID}:${step.messageID ?? 'sin-mensaje'}:${ref}`;
   });
+  const usageGroups = metrics.models ?? [];
+  const usageKeys = uniqueKeys(usageGroups, group => usageModelLabel(group));
   const measurementKeys = uniqueKeys(measurements, item => {
     const firstEvidence = item.evidence?.[0];
     const ref = firstEvidence ? `${firstEvidence.captureID}:${firstEvidence.arrival}` : 'sin-evidencia';
@@ -160,6 +192,77 @@ export function TraceMetricsView({ trace }: Props) {
         <p className={noticeClass}>Sin pasos de modelo observados en el alcance.</p>
       ) : (
         <>
+          {usageGroups.length > 0 && (
+          <section aria-label="Coste estimado y tokens por modelo" className="space-y-1">
+            <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              Coste estimado y tokens por proveedor y modelo
+            </h5>
+            <p className={noticeClass}>
+              El coste por modelo es una estimación de OpenCode, no una factura ni una medición verificada
+              del proveedor; los tokens por modelo son tokens normalizados que informa el runtime de
+              OpenCode y no miden el consumo del proveedor. Cada cifra se compone sólo de los pasos
+              observados de ese modelo: los acumulados de sesión y la compactación no se suman a los
+              pasos y los despachos y reintentos no añaden consumo. Un modelo desconocido queda aparte.
+            </p>
+            <div className="overflow-x-auto">
+              <table data-metrics-models aria-label="Coste estimado y tokens por proveedor y modelo" className={tableClass}>
+                <thead>
+                  <tr>
+                    <th className={cellClass}>Modelo</th>
+                    <th className={cellClass}>Pasos</th>
+                    {tokenColumns.map(column => (
+                      <th key={column.key} className={cellClass}>{column.label}</th>
+                    ))}
+                    <th className={cellClass}>Coste (USD, estimación de OpenCode)</th>
+                    <th className={cellClass}>Composición del agregado</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {usageGroups.map((group, index) => (
+                    <tr key={usageKeys[index]} data-model-usage-row data-model-value={usageModelLabel(group)}>
+                      <td className={cellClass} data-model-usage-label>{usageModelLabel(group)}</td>
+                      <td className={`${cellClass} font-mono`}>{group.steps.length}</td>
+                      {tokenColumns.map(column => (
+                        <td
+                          key={column.key}
+                          className={`${cellClass} font-mono`}
+                          data-usage-token={column.key}
+                        >
+                          {numberOrUnknown(tokenValue(group.tokens.value, column.key))}
+                        </td>
+                      ))}
+                      <td className={`${cellClass} font-mono`} data-model-usage-cost>
+                        {usageCostCell(group.costUSD.value)}
+                      </td>
+                      <td className={cellClass} data-model-usage-composition>
+                        {usageComposition(group)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <ul aria-label="Pasos que componen las cifras por modelo" className="space-y-1">
+              {usageGroups.map((group, index) => (
+                <li key={usageKeys[index]}>
+                  <details data-model-usage-details className="rounded-lg border border-slate-200 dark:border-slate-800">
+                    <summary className="cursor-pointer select-none px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100">
+                      Modelo {usageModelLabel(group)} · {group.steps.length} pasos ·{' '}
+                      {group.tokens.contributingSteps} con consumo · coste {usageCostCell(group.costUSD.value)}
+                    </summary>
+                    <ul className="space-y-0.5 p-2 pl-3 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                      {group.steps.map(step => (
+                        <li key={`${usageKeys[index]}:${step.index}`} data-model-usage-step data-outcome={step.outcome}>
+                          {usageStepLabel(step)} · desenlace {stepOutcomeLabel(step.outcome)} · {usageStepRole(step)}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                </li>
+              ))}
+            </ul>
+          </section>
+          )}
           <div className="overflow-x-auto">
             <table data-metrics-steps aria-label="Pasos de modelo con tokens desglosados" className={tableClass}>
               <thead>

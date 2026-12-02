@@ -2132,6 +2132,172 @@ test('UI: Métricas en tabla con tokens desglosados, desconocidos sin cero, cons
   assert.ok(notices.includes('unrecognized-session-envelope'));
 });
 
+const usageTokens = (input, output, reasoning = 0, read = 0, write = 0) => ({ input, output,
+  reasoning, cache: { read, write } });
+
+const usageStepMetric = (value, field) => ({ ...metric(value,
+  `opencode.event.session.step.ended.${field}`, 'model-step', field === 'cost' ? 'estimated' : undefined),
+  basis: field === 'cost' ? 'runtime-estimate-not-invoice' : 'runtime-normalized-unverified',
+  ...(field === 'cost' ? {} : { providerReported: null }) });
+
+const usageStep = (index, model, overrides = {}) => ({
+  ...metricStep(index, {
+    model: metric(model, 'opencode.event.session.step.started.model', 'model-step'),
+    tokens: usageStepMetric(usageTokens(60 + index, 12 + index), 'tokens'),
+    costUSD: usageStepMetric(0.01 * (index + 1), 'cost'),
+    ...overrides,
+  }),
+});
+
+const usageFixture = () => {
+  const alpha = { providerID: 'synthetic', id: 'alpha' };
+  const beta = { providerID: 'synthetic', id: 'beta' };
+  const missingTokens = { ...metric(null, null, 'model-step'),
+    basis: 'runtime-normalized-unverified', providerReported: null };
+  const missingCost = { ...metric(null, null, 'model-step'), basis: 'runtime-estimate-not-invoice' };
+  return [
+    usageStep(0, alpha, { tokens: usageStepMetric(usageTokens(100, 20, 0, 4, 2), 'tokens'),
+      costUSD: usageStepMetric(0.05, 'cost') }),
+    usageStep(1, alpha, { tokens: usageStepMetric(usageTokens(50, 10, 1), 'tokens'),
+      costUSD: usageStepMetric(0.02, 'cost') }),
+    usageStep(2, beta, { tokens: usageStepMetric(usageTokens(10, 5), 'tokens'),
+      costUSD: usageStepMetric(0, 'cost') }),
+    usageStep(3, null, { tokens: usageStepMetric(usageTokens(7, 3), 'tokens'),
+      costUSD: usageStepMetric(0.001, 'cost') }),
+    usageStep(4, alpha, { tokens: usageStepMetric(usageTokens(25, 5), 'tokens'),
+      costUSD: usageStepMetric(0.01, 'cost'), outcome: 'failed', state: 'failed', finish: null,
+      error: { type: 'http-error', message: 'fallo sintético con consumo observado', status: 500 } }),
+    usageStep(5, alpha, { tokens: missingTokens, costUSD: missingCost,
+      outcome: 'failed', state: 'failed', finish: null,
+      error: { type: 'http-error', message: 'fallo sintético sin consumo', status: 503 } }),
+    usageStep(6, alpha, { tokens: missingTokens, costUSD: missingCost, outcome: 'ambiguous',
+      state: 'ambiguous', finish: null, omissions: ['multiple-step-results-not-collapsed'] }),
+    usageStep(7, beta, { tokens: missingTokens, costUSD: missingCost, outcome: 'not-observed',
+      state: null, finish: null, startedAt: null, endedAt: null, elapsedMs: null }),
+  ];
+};
+
+const usageModelStep = (index, outcome, tokensObserved, costObserved) =>
+  ({ index, sessionID: sessions.root, messageID: `msg_m${index}`, outcome, tokensObserved, costObserved });
+
+const usageModels = () => [
+  {
+    model: { providerID: 'synthetic', id: 'alpha' },
+    steps: [usageModelStep(0, 'ended', true, true), usageModelStep(1, 'ended', true, true),
+      usageModelStep(4, 'failed', true, true), usageModelStep(5, 'failed', false, false),
+      usageModelStep(6, 'ambiguous', false, false)],
+    tokens: { value: usageTokens(175, 35, 1, 4, 2), contributingSteps: 3, unknownSteps: 1 },
+    costUSD: { value: 0.08, contributingSteps: 3, unknownSteps: 1 },
+    ambiguousSteps: 1,
+    failedWithConsumption: 1,
+  },
+  {
+    model: { providerID: 'synthetic', id: 'beta' },
+    steps: [usageModelStep(2, 'ended', true, true), usageModelStep(7, 'not-observed', false, false)],
+    tokens: { value: usageTokens(10, 5), contributingSteps: 1, unknownSteps: 1 },
+    costUSD: { value: 0, contributingSteps: 1, unknownSteps: 1 },
+    ambiguousSteps: 0,
+    failedWithConsumption: 0,
+  },
+  {
+    model: null,
+    steps: [usageModelStep(3, 'ended', true, true)],
+    tokens: { value: usageTokens(7, 3), contributingSteps: 1, unknownSteps: 0 },
+    costUSD: { value: 0.001, contributingSteps: 1, unknownSteps: 0 },
+    ambiguousSteps: 0,
+    failedWithConsumption: 0,
+  },
+];
+
+test('UI: coste estimado y tokens por modelo con desconocido aparte, ceros informados y exclusiones explícitas',
+  { timeout: 120000 }, async t => {
+    const traced = 'ccccdddd-3d3d-4d3d-83d3-3d3d3d3d3d3d';
+    const measurements = [{
+      diagnosticVersion: 1, type: 'diagnostic.measurement', projectID: 'prj-t',
+      sessionID: sessions.root, executionID: null, messageID: null, callID: null,
+      kind: 'session-total', model: metric(null, null, 'session-total'),
+      tokens: { ...metric(usageTokens(999, 99), 'opencode.event.session.usage.updated.tokens', 'session-total'),
+        basis: 'runtime-normalized-unverified', providerReported: null },
+      costUSD: { ...metric(42, 'opencode.event.session.usage.updated.cost', 'session-total', 'estimated'),
+        basis: 'runtime-estimate-not-invoice' },
+      outcome: 'updated', error: null, evidence: [evRef(70, 'evt-usage-total', 'session.usage.updated')],
+      omissions: [],
+    }, {
+      diagnosticVersion: 1, type: 'diagnostic.measurement', projectID: 'prj-t',
+      sessionID: sessions.childA, executionID: null, messageID: null, callID: null,
+      kind: 'compaction', model: metric(null, null, 'compaction'),
+      tokens: { ...metric(usageTokens(80, 4), 'opencode.event.session.compaction.ended.tokens', 'compaction'),
+        basis: 'runtime-normalized-unverified', providerReported: null },
+      costUSD: { ...metric(0.5, 'opencode.event.session.compaction.ended.cost', 'compaction', 'estimated'),
+        basis: 'runtime-estimate-not-invoice' },
+      outcome: 'ended', error: null, evidence: [evRef(71, 'evt-compaction-2', 'session.compaction.ended')],
+      omissions: [],
+    }];
+    const overrides = {
+      list: () => jsonResponse({ executions: [execution(traced, { status: 'succeeded', sessionID: sessions.root })] }),
+      detail: id => jsonResponse({ ...detail(id), execution: execution(id, { status: 'succeeded', sessionID: sessions.root }) }),
+      trace: traceId => jsonResponse({ ...fullTrace(traceId),
+        metrics: { steps: usageFixture(), models: usageModels(), measurements, pendingInbox: [],
+          coverage: metricsFixture().coverage } }),
+    };
+    const page = (await openTraceTab(t, overrides, traced)).page;
+    await page.getByRole('tablist', { name: 'Dimensiones diagnósticas de la traza' })
+      .getByRole('tab', { name: 'Métricas' }).click();
+    await page.waitForFunction(() => document.querySelector('#traza-tab-metrics')?.getAttribute('aria-selected') === 'true');
+    await page.locator('table[data-metrics-models]').waitFor();
+
+    const rows = page.locator('[data-model-usage-row]');
+    assert.equal(await rows.count(), 3, 'the models view grouped an unexpected number of models');
+    assert.deepEqual(await rows.locator('[data-model-usage-label]').allInnerTexts(),
+      ['synthetic/alpha', 'synthetic/beta', 'desconocido'],
+      'the unknown model must stay apart and known models must be sorted');
+    const alphaRow = rows.nth(0);
+    assert.equal(await alphaRow.locator('[data-usage-token="input"]').innerText(), '175');
+    assert.equal(await alphaRow.locator('[data-usage-token="output"]').innerText(), '35');
+    assert.equal(await alphaRow.locator('[data-usage-token="reasoning"]').innerText(), '1');
+    assert.equal(await alphaRow.locator('[data-usage-token="cache.read"]').innerText(), '4');
+    assert.equal(await alphaRow.locator('[data-usage-token="cache.write"]').innerText(), '2');
+    assert.equal(await alphaRow.locator('[data-model-usage-cost]').innerText(), '0.08 USD');
+    assert.ok((await alphaRow.locator('[data-model-usage-composition]').innerText())
+      .includes('5 pasos · 3 componen las cifras · 1 sin consumo informado · 1 ambiguo excluido · 1 fallido con consumo observado'),
+      'the alpha composition did not expose kept failed consumption, absence and excluded ambiguity');
+
+    const betaRow = rows.nth(1);
+    assert.equal(await betaRow.locator('[data-usage-token="input"]').innerText(), '10');
+    assert.equal(await betaRow.locator('[data-model-usage-cost]').innerText(), '0 USD');
+    assert.ok(!(await betaRow.locator('[data-model-usage-cost]').innerText()).includes('desconocido'),
+      'a reported zero cost must not render as unknown');
+    assert.ok((await betaRow.locator('[data-model-usage-composition]').innerText())
+      .includes('2 pasos · 1 componen las cifras · 1 sin consumo informado'));
+
+    const unknownRow = rows.nth(2);
+    assert.equal(await unknownRow.locator('[data-usage-token="input"]').innerText(), '7');
+    assert.equal(await unknownRow.locator('[data-model-usage-cost]').innerText(), '0.001 USD');
+
+    const modelsTable = await page.locator('table[data-metrics-models]').innerText();
+    assert.ok(!modelsTable.includes('999') && !modelsTable.includes('42') && !modelsTable.includes('80'),
+      'session totals or compaction were mixed into the per-model figures');
+
+    const notices = await page.locator('section[aria-label="Coste estimado y tokens por modelo"]').innerText();
+    assert.ok(notices.includes('estimación de OpenCode'));
+    assert.ok(notices.includes('no una factura'));
+    assert.ok(notices.includes('tokens normalizados'));
+    assert.ok(notices.includes('no miden el consumo del proveedor'));
+    assert.ok(notices.includes('no se suman a los pasos'));
+    assert.ok(notices.includes('no añaden consumo'));
+
+    await page.locator('details[data-model-usage-details] summary').nth(0).click();
+    const detailsText = await page.locator('details[data-model-usage-details]').nth(0).innerText();
+    assert.ok(detailsText.includes('msg_m0'));
+    assert.ok(detailsText.includes('msg_m4'));
+    assert.ok(detailsText.includes('fallido incluido con consumo observado'));
+    assert.ok(detailsText.includes('msg_m5'));
+    assert.ok(detailsText.includes('sin consumo informado'));
+    assert.ok(detailsText.includes('msg_m6'));
+    assert.ok(detailsText.includes('ambiguo excluido del agregado'));
+    assert.equal(await page.locator('details[data-model-usage-details] summary').count(), 3);
+  });
+
 const skillFixture = id => ({
   ...fullTrace(id),
   skills: {

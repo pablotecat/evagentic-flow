@@ -242,7 +242,9 @@ export async function fixture(t, options = {}) {
     serverConfig.providers = { synthetic: { name: 'Synthetic',
       package: '@opencode/ai/providers/openai-compatible', settings: { baseURL, apiKey: 'synthetic-header-secret' },
       models: { synthetic: { name: 'Synthetic', limit: { context: 32000, output: 1000 },
-        ...(options.modelCost ? { cost: options.modelCost } : {}) } } } };
+        ...(options.modelCost ? { cost: options.modelCost } : {}) },
+      ...(options.secondaryModel ? { secondary: { name: 'Secondary synthetic',
+        limit: { context: 32000, output: 1000 }, cost: options.secondaryModel } } : {}) } } };
     serverConfig.policies = [{ action: 'provider.use', resource: '*', effect: 'deny' },
       { action: 'provider.use', resource: 'synthetic', effect: 'allow' }];
   }

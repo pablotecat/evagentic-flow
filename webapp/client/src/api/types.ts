@@ -342,9 +342,34 @@ export type MetricCoverage = {
 
 export type TraceMetrics = {
   steps: ModelStep[];
+  models: ModelUsage[];
   measurements: TraceMeasurement[];
   pendingInbox: PendingInboxItem[];
   coverage: MetricCoverage | null;
+};
+
+export type ModelUsageStep = {
+  index: number;
+  sessionID: string;
+  messageID: string | null;
+  outcome: string;
+  tokensObserved: boolean;
+  costObserved: boolean;
+};
+
+export type ModelUsageFigure<T> = {
+  value: T | null;
+  contributingSteps: number;
+  unknownSteps: number;
+};
+
+export type ModelUsage = {
+  model: ModelIdentity | null;
+  steps: ModelUsageStep[];
+  tokens: ModelUsageFigure<TokenCounts>;
+  costUSD: ModelUsageFigure<number>;
+  ambiguousSteps: number;
+  failedWithConsumption: number;
 };
 
 export type ToolOutputPart = { type: 'text'; text: string };

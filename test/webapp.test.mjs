@@ -983,6 +983,105 @@ test('la traza expone árbol, intervalos y herramientas de la delegación anidad
       'the trace of the first execution mixed a later execution');
   });
 
+test('el coste estimado y los tokens por modelo cuadran con el lector independiente',
+  { timeout: 480000 }, async t => {
+    const instance = await fixture(t, { simulation: true,
+      modelCost: { input: 1, output: 2 }, secondaryModel: { input: 3, output: 5 },
+      config: { secrets: ['synthetic-secret-42'] },
+      serverConfig: { experimental: { subagent_depth: 3 }, agents: { 'synthetic-branch': { mode: 'all',
+        model: 'synthetic/secondary', description: 'Synthetic branching agent',
+        permissions: [{ action: 'subagent', resource: 'synthetic-branch', effect: 'allow' }] } } } });
+    const { app } = await launchWebapp(t, instance);
+    const created = await createExecution(app, 'coste-por-modelo', 'Encargo con dos modelos. SYNTHETIC_USAGE_TREE');
+    assert.equal(created.status, 201);
+    const executionId = created.body.execution.id;
+    const completed = await eventually(async () => {
+      const body = (await executionDetail(app, executionId)).body;
+      return body.execution.sessionID && body.execution.status === 'succeeded' ? body : undefined;
+    }, 'the two-model execution did not finish', 300000);
+    const root = completed.execution.sessionID;
+
+    const trace = await eventually(async () => {
+      const body = (await traceOf(app, executionId)).body;
+      return body?.readable === true && body.metrics?.steps?.length >= 3 ? body : undefined;
+    }, 'the trace did not expose the model steps of the two models', 120000);
+    const readerRows = runReader(instance, root, '--metrics');
+    const readerSteps = readerRows.filter(row => row.type === 'diagnostic.model-step');
+    assert.equal(trace.metrics.steps.length, readerSteps.length,
+      'the published steps diverged from the independent reader');
+
+    const emptyTokens = () => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } });
+    const addTokens = (sum, value) => {
+      sum.input += value.input;
+      sum.output += value.output;
+      sum.reasoning += value.reasoning;
+      sum.cache.read += value.cache.read;
+      sum.cache.write += value.cache.write;
+    };
+    const expected = new Map();
+    for (const step of readerSteps) {
+      const model = step.model.value;
+      const key = model === null ? null : `${model.providerID}/${model.id}`;
+      if (!expected.has(key)) expected.set(key, { model, steps: 0, tokens: null, costUSD: null,
+        tokenSteps: 0, costSteps: 0 });
+      const group = expected.get(key);
+      group.steps++;
+      if (step.tokens.value !== null) {
+        group.tokens ??= emptyTokens();
+        addTokens(group.tokens, step.tokens.value);
+        group.tokenSteps++;
+      }
+      if (step.costUSD.value !== null) {
+        group.costUSD = (group.costUSD ?? 0) + step.costUSD.value;
+        group.costSteps++;
+      }
+    }
+
+    const groups = trace.metrics.models;
+    assert.equal(groups.length, expected.size, 'the model groups diverged from the reader grouping');
+    const sortedKnown = groups.filter(group => group.model !== null)
+      .map(group => `${group.model.providerID}/${group.model.id}`);
+    assert.deepEqual(sortedKnown, [...sortedKnown].sort(),
+      'known models must be sorted and the unknown model kept apart');
+    const totalSteps = readerSteps.length;
+    assert.equal(groups.reduce((sum, group) => sum + group.steps.length, 0), totalSteps,
+      'the model groups lost or duplicated steps');
+    for (const group of groups) {
+      const key = group.model === null ? null : `${group.model.providerID}/${group.model.id}`;
+      const reference = expected.get(key);
+      assert.ok(reference, `the webapp published an unexpected model group: ${key}`);
+      assert.deepEqual(group.model, reference.model);
+      assert.equal(group.steps.length, reference.steps);
+      assert.equal(group.tokens.contributingSteps, reference.tokenSteps);
+      assert.equal(group.tokens.unknownSteps + group.tokens.contributingSteps + group.ambiguousSteps,
+        reference.steps);
+      assert.equal(group.costUSD.unknownSteps + group.costUSD.contributingSteps + group.ambiguousSteps,
+        reference.steps);
+      if (reference.tokens === null) assert.equal(group.tokens.value, null);
+      else assert.deepEqual(group.tokens.value, reference.tokens);
+      if (reference.costUSD === null) assert.equal(group.costUSD.value, null);
+      else assert.ok(Math.abs(group.costUSD.value - reference.costUSD) < 1e-12,
+        `the aggregated cost of ${key} diverged from the reader`);
+      assert.equal(group.costUSD.contributingSteps, reference.costSteps);
+      for (const step of group.steps) {
+        assert.ok(step.index >= 0 && step.index < trace.metrics.steps.length,
+          `a model group referenced an unknown step index: ${step.index}`);
+        assert.equal(trace.metrics.steps[step.index].sessionID, step.sessionID);
+        assert.equal(trace.metrics.steps[step.index].outcome, step.outcome);
+      }
+    }
+
+    const models = new Map(groups.map(group => [group.model?.id ?? null, group]));
+    const primary = models.get('synthetic');
+    const secondary = models.get('secondary');
+    assert.ok(primary && primary.tokens.value && primary.tokens.value.input > 0
+      && primary.costUSD.value !== null && primary.costUSD.value > 0,
+      'the default model did not expose observed tokens and cost');
+    assert.ok(secondary && secondary.tokens.value && secondary.tokens.value.input > 0
+      && secondary.costUSD.value !== null && secondary.costUSD.value > 0,
+      'the secondary model did not expose observed tokens and cost');
+  });
+
 test('la traza mantiene desconocidas una llamada sin desenlace y una relación sin llamada observada',
   { timeout: 480000 }, async t => {
     const instance = await fixture(t, { simulation: true, syntheticTools: true,
