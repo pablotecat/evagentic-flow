@@ -1,9 +1,11 @@
 # Exportación manual acreditada a Phoenix local
 
 Implementa [#54](https://github.com/pablotecat/evagentic-flow/issues/54) de la serie de
-telemetría local de «Flujo en Proyecto», bajo la decisión de elegibilidad y lista
-permitida aprobada por el operador en [#52](https://github.com/pablotecat/evagentic-flow/issues/52).
-No sustituye las decisiones de captura de los ADR 0005 y 0007: las conserva.
+telemetría local de «Flujo en Proyecto», bajo la decisión de elegibilidad, lista
+permitida y alcance de validación aprobada y actualizada por el operador en
+[#52](https://github.com/pablotecat/evagentic-flow/issues/52) (comentarios de cierre de
+alcance y retirada de auditoría de red del host). No sustituye las decisiones de captura
+de los ADR 0005 y 0007: las conserva.
 
 ## Decisiones
 
@@ -107,18 +109,34 @@ No sustituye las decisiones de captura de los ADR 0005 y 0007: las conserva.
   con `target="_blank"` y `rel="noopener noreferrer"` sólo tras acreditación, error
   sanitizado con evidencia intacta, ausencia del panel cuando está apagado, y aislamiento
   por `executionId` al cambiar entre ejecuciones durante carga/envío/error.
+- `test/phoenix-real.test.mjs` (opt-in mediante
+  `EVAGENTIC_PHOENIX_REAL_URL=http://127.0.0.1:<puerto>`, omitida por defecto en
+  `npm test`): reutiliza Playwright, la webapp (habilitando Phoenix únicamente con el
+  parámetro `phoenix` de `startApp` en el arnés, nunca por defecto), la instancia
+  OpenCode sintética aislada y el lector independiente (`scripts/inspect.mjs`). Comprueba
+  la aceptación real mínima: ejecución sintética con consumo desde la webapp, ausencia de
+  enlace antes del envío, envío manual, inspección por GraphQL y apertura de la traza
+  exacta en otra pestaña del visor Phoenix, contraste de modelo/consumo y procedencia
+  distinguible de la estimación de OpenCode, exclusión de señuelos y preservación del
+  diario sin relanzar; además de una prueba separada de fallo visible contra un puerto
+  loopback dedicado sin listener (sin detener un Phoenix gestionado externamente).
 
-## Límites y bloqueo por infraestructura real
+## Límites y estado de validación
 
-- **Validación pendiente y bloqueada por infraestructura real (#54 sigue bloqueada y no
-  integrada):** en este entorno no hay una instancia real de Arize Phoenix disponible
-  (Docker inaccesible y sin servicios compartidos) ni un mecanismo autorizado para
-  bloquear y monitorizar todo el tráfico saliente no local, incluido DNS, del recorrido
-  completo (**navegador, webapp, OpenCode aislado, proveedor sintético y Phoenix real**).
-  Las pruebas offline acreditan el contrato OTLP/HTTP Protobuf, GraphQL Relay Connection y
-  la proyección frente al receptor local controlado `test/support/phoenix-receiver.mjs`,
-  pero **no acreditan** la apertura de la traza en un Phoenix real, los metadatos visibles
-  en su interfaz ni el aislamiento real de red/DNS exigidos por #52 y #54.
+- **Decisión actualizada de entorno y validación pendiente (#54 sin dar por validada
+  hasta ejecutar la prueba real):** el operador retiró la exigencia de bloqueo y
+  monitorización de tráfico de red/DNS a nivel del sistema (#52 comentario `7359549183`,
+  #54 comentario `7359556010`) y autorizó preparar Arize Phoenix real (`22.1.0`) en un
+  entorno Python temporal local en `127.0.0.1`, sin instalación global ni servicio
+  compartido, con recursos externos desactivados y retención máxima de 24 horas (borrado
+  al concluir la prueba). No se certificará ausencia de intentos de red a nivel del host,
+  ni se autoriza enviar datos fuera de la máquina ni activar el piloto real: sólo datos
+  sintéticos de instancia dedicada, envío manual tras cierre acreditado, lista permitida
+  y señuelos excluidos. Las pruebas offline con `test/support/phoenix-receiver.mjs`
+  acreditan el contrato OTLP/HTTP Protobuf, la lista de campos/señuelos y GraphQL Relay
+  Connection; `test/phoenix-real.test.mjs` queda preparada pero **aún no ejecutada**, por
+  lo que este ADR **no afirma validación contra Phoenix real** hasta ejecutarla sobre la
+  instancia local confirmada y documentar lo observado.
 - **Alcance del detalle de acciones por sesión (#55 separado):** este corte proyecta la
   traza mínima (envolvente de ejecución, sesiones con intervalo observado válido y pasos
   de modelo completos con listas resumidas de herramientas y skills permitidas). No cubre
