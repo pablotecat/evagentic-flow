@@ -7,14 +7,15 @@ import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { eventually, fixture } from './support/instance.mjs';
+import { eventually, fixture, records } from './support/instance.mjs';
 import { PHOENIX_ALLOWED_ATTRIBUTES, PHOENIX_SPAN_NAMES } from './support/phoenix-receiver.mjs';
-import { appFetch, createExecution, executionDetail, launchWebapp } from './support/webapp.mjs';
+import { appFetch, createExecution, executionDetail, launchWebapp, replyInteraction } from './support/webapp.mjs';
 
 const RAW_PHOENIX_URL = process.env.EVAGENTIC_PHOENIX_REAL_URL?.trim() ?? '';
 const SKIP_REASON = 'set EVAGENTIC_PHOENIX_REAL_URL=http://127.0.0.1:<port> to run against a real local Phoenix instance';
 const EXPECTED_PROJECT_NAME = 'Flujo en Proyecto';
-const EXPECTED_SPAN_KINDS = { execution: 'chain', session: 'chain', 'model-step': 'llm' };
+const EXPECTED_SPAN_KINDS = { execution: 'chain', session: 'chain', 'model-step': 'llm',
+  'tool-attempt': 'tool', wait: 'chain' };
 const LOOPBACK_HTTP_URL = /^http:\/\/127\.0\.0\.1(?::(\d+))?$/;
 
 const parseLoopbackPhoenix = raw => {
@@ -35,7 +36,7 @@ const INSPECT_TRACE_QUERY = [
   '        trace(traceId: $traceId) {',
   '          id',
   '          traceId',
-  '          spans(first: 50) {',
+  '          spans(first: 100) {',
   '            edges {',
   '              node {',
   '                spanId',
@@ -408,4 +409,219 @@ test('Phoenix real: fallo visible con destino loopback apagado sin alterar evide
       'failed Phoenix export altered the capture journal');
     assert.equal(instance.simulationLog().split('\n').filter(Boolean).length, trafficBefore,
       'failed Phoenix export dispatched synthetic model traffic');
+  });
+
+const answerForField = field => {
+  if (field.type === 'select' || field.type === 'radio') return field.options?.[0]?.value ?? 'Proceed';
+  if (field.type === 'multiselect') return [field.options?.[0]?.value ?? 'Proceed'];
+  if (field.type === 'checkbox') return true;
+  if (field.type === 'number') return 1;
+  return 'Proceed';
+};
+
+test('Phoenix real (#55): acciones, esperas y relaciones del árbol acreditadas en API y visor sin contenido',
+  { skip: !RAW_PHOENIX_URL ? SKIP_REASON : false, timeout: 420000 }, async t => {
+    const phoenixOptions = {
+      baseURL: RAW_PHOENIX_URL,
+      syntheticProviders: ['synthetic'],
+      labels: {
+        providers: ['synthetic'],
+        models: ['synthetic/synthetic'],
+        tools: ['synthetic_actions_inspect'],
+      },
+    };
+    const phoenix = parseLoopbackPhoenix(RAW_PHOENIX_URL);
+    const instance = await fixture(t, {
+      simulation: true,
+      syntheticTools: true,
+      modelCost: { input: 1, output: 2 },
+      config: { secrets: ['synthetic-secret-42'] },
+    });
+    const { app } = await launchWebapp(t, instance, { phoenix: phoenixOptions });
+
+    const created = await createExecution(app, 'phoenix-55-real-actions', 'SYNTHETIC_HUMAN');
+    assert.equal(created.status, 201);
+    const executionId = created.body.execution.id;
+    const rootSessionID = await eventually(async () => {
+      const sessionID = (await executionDetail(app, executionId)).body.execution.sessionID;
+      return sessionID ?? undefined;
+    }, 'human execution did not confirm its root session', 120000);
+    await eventually(async () => {
+      const pending = (await executionDetail(app, executionId)).body.interactions?.pending ?? [];
+      return pending.some(item => item.kind === 'form' && item.sessionID === rootSessionID);
+    }, 'root form interaction was not surfaced', 120000);
+
+    const permissionChild = (await instance.api('/api/session', {
+      parentID: rootSessionID,
+      location: { directory: instance.projects[0] },
+      permissions: [{ action: 'synthetic.approval', resource: '*', effect: 'ask' }],
+    })).data;
+    assert.ok(permissionChild?.id, 'child session with ask permission was not created');
+    await instance.api(`/api/session/${permissionChild.id}/prompt`, { text: 'SYNTHETIC_HUMAN' });
+
+    const closedDeadline = Date.now() + 300000;
+    while (Date.now() < closedDeadline) {
+      const detail = (await executionDetail(app, executionId)).body;
+      if (detail.execution.status === 'succeeded') break;
+      const pending = detail.interactions?.pending ?? [];
+      if (pending.length) {
+        const item = pending[0];
+        const reply = item.kind === 'permission'
+          ? await replyInteraction(app, executionId, {
+            kind: item.kind, sessionID: item.sessionID, requestID: item.requestID, decision: 'once',
+          })
+          : await replyInteraction(app, executionId, {
+            kind: item.kind,
+            sessionID: item.sessionID,
+            requestID: item.requestID,
+            answer: { [item.request.fields[0].key]: answerForField(item.request.fields[0]) },
+          });
+        assert.equal(reply.status, 200, 'a pending interaction could not be answered');
+        continue;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const closedDetail = (await executionDetail(app, executionId)).body;
+    assert.equal(closedDetail.execution.status, 'succeeded', 'human execution did not close');
+    assert.equal(closedDetail.interactions.pending.length, 0, 'an interaction remained pending');
+
+    const toolChild = (await instance.api('/api/session', {
+      parentID: rootSessionID,
+      location: { directory: instance.projects[0] },
+    })).data;
+    assert.ok(toolChild?.id, 'child session for recovered tool attempt was not created');
+    await instance.api(`/api/session/${toolChild.id}/prompt`, { text: 'SYNTHETIC_ACTION_RECOVERY' });
+    await instance.api(`/api/experimental/session/${toolChild.id}/wait`, {});
+    await eventually(async () => (await records(instance.captureDirectory))
+      .some(row => row.sessionID === toolChild.id && row.type === 'session.execution.succeeded'),
+    'tool child session did not finish', 180000);
+
+    const browser = await chromium.launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    t.after(() => context.close());
+    const page = await context.newPage();
+    await page.goto(`${app.url}/#/executions/${encodeURIComponent(executionId)}/conversation`);
+    await awaitTerminalStatus(page, 'succeeded', 'Finalizada', 30000);
+
+    const sendButton = page.getByRole('button', { name: 'Enviar a Phoenix' });
+    await sendButton.waitFor({ timeout: 30000 });
+    const captureHashBefore = await hashCapture(instance.captureDirectory);
+    const trafficBefore = instance.simulationLog().split('\n').filter(Boolean).length;
+
+    await sendButton.click();
+    const link = page.getByRole('link', { name: 'Ver en Phoenix' });
+    await link.waitFor({ timeout: 30000 });
+    const afterState = await appFetch(app, `/api/executions/${executionId}/phoenix`);
+    assert.equal(afterState.status, 200);
+    assert.equal(afterState.body.query, 'verified');
+    const expectedTraceID = afterState.body.trace?.traceID;
+    assert.match(expectedTraceID ?? '', /^[0-9a-f]{32}$/);
+
+    const readerMetrics = inspectMetrics(instance, rootSessionID);
+    const emittedReaderAttempts = readerMetrics.filter(row => row.type === 'diagnostic.tool-attempt'
+      && typeof row.calledAt === 'number' && Number.isFinite(row.calledAt) && row.calledAt > 0
+      && typeof row.endedAt === 'number' && Number.isFinite(row.endedAt) && row.endedAt >= row.calledAt
+      && typeof row.messageID === 'string' && row.messageID.length > 0
+      && typeof row.callID === 'string' && row.callID.length > 0);
+    const emittedReaderWaits = readerMetrics.filter(row => row.type === 'diagnostic.wait'
+      && isValidInterval(row)
+      && typeof row.requestID === 'string' && row.requestID.length > 0
+      && typeof row.kind === 'string' && row.kind.length > 0);
+    assert.ok(emittedReaderAttempts.length >= 2, 'independent reader did not observe tree tool attempts');
+    assert.ok(emittedReaderWaits.length >= 2, 'independent reader did not observe tree waits');
+
+    const inspected = await queryPhoenixTrace(phoenix, expectedTraceID);
+    for (const span of inspected.spans) {
+      assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected Phoenix span name ${span.name}`);
+      assert.equal(span.spanKind, EXPECTED_SPAN_KINDS[span.name], `unexpected Phoenix spanKind for ${span.name}`);
+      for (const key of Object.keys(span.attributes)) {
+        assert.notEqual(key, 'llm.token_count.total',
+          'Phoenix span attributes unexpectedly included llm.token_count.total');
+        assert.ok(!key.startsWith('llm.cost.'),
+          `Phoenix span attributes unexpectedly included provider cost attribute ${key}`);
+        assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(key), `unexpected Phoenix span attribute ${key}`);
+      }
+    }
+    const executionSpan = inspected.spans.find(span => span.name === 'execution');
+    assert.ok(executionSpan, 'Phoenix trace did not include execution span');
+    const sessionSpans = inspected.spans.filter(span => span.name === 'session');
+    const sessionIDs = new Set(sessionSpans.map(span => span.spanId));
+    const rootSpan = sessionSpans.find(span => span.attributes['evagentic.relation'] === 'view-root');
+    const parentOnlySpans = sessionSpans.filter(span =>
+      span.attributes['evagentic.relation'] === 'parent-observed-call-unknown');
+    assert.equal(rootSpan?.parentId, executionSpan.spanId, 'view-root session must hang from execution');
+    assert.ok(parentOnlySpans.length >= 2, 'parent-observed-call-unknown child sessions were not projected');
+    assert.ok(parentOnlySpans.every(span => span.parentId === null),
+      'parent-observed-call-unknown must not invent parentId in Phoenix');
+
+    const attemptSpans = inspected.spans.filter(span => span.name === 'tool-attempt');
+    assert.equal(attemptSpans.length, emittedReaderAttempts.length,
+      'Phoenix tool-attempt count did not match --metrics tree attempts');
+    assert.ok(attemptSpans.every(span => sessionIDs.has(span.parentId)),
+      'a tool-attempt span was detached from its session');
+    assert.ok(attemptSpans.some(span => span.attributes['tool.name'] === 'synthetic_actions_inspect'
+      && span.attributes['evagentic.outcome'] === 'error'),
+    'recovered failure tool-attempt was not observed in Phoenix');
+    assert.ok(attemptSpans.some(span => span.attributes['tool.name'] === 'synthetic_actions_inspect'
+      && span.attributes['evagentic.outcome'] === 'success'),
+    'recovered success tool-attempt was not observed in Phoenix');
+    for (const span of attemptSpans) {
+      assert.equal(span.attributes['llm.token_count.prompt'], undefined);
+      assert.equal(span.attributes['llm.token_count.completion'], undefined);
+      assert.equal(span.attributes['evagentic.opencode_cost_estimate_usd'], undefined);
+    }
+
+    const waitSpans = inspected.spans.filter(span => span.name === 'wait');
+    assert.equal(waitSpans.length, emittedReaderWaits.length,
+      'Phoenix wait count did not match reader waits with both ends observed');
+    assert.ok(waitSpans.every(span => sessionIDs.has(span.parentId)),
+      'a wait span was detached from its session');
+    assert.ok(waitSpans.some(span => span.attributes['evagentic.wait_kind'] === 'form'
+      && span.attributes['evagentic.outcome'] === 'replied'),
+    'root form wait was not observed in Phoenix');
+    assert.ok(waitSpans.some(span => span.attributes['evagentic.wait_kind'] === 'permission'
+      && span.attributes['evagentic.outcome'] === 'replied'),
+    'child permission wait was not observed in Phoenix');
+    for (const span of waitSpans) {
+      assert.equal(span.attributes['llm.token_count.prompt'], undefined);
+      assert.equal(span.attributes['llm.token_count.completion'], undefined);
+      assert.equal(span.attributes['evagentic.opencode_cost_estimate_usd'], undefined);
+    }
+
+    const forbidden = [
+      ['synthetic secret', 'synthetic-secret-42'],
+      ['synthetic question', 'Synthetic question'],
+      ['synthetic resource', 'Synthetic resource'],
+      ['synthetic failure', 'Synthetic failure'],
+      ['synthetic result', 'Synthetic result'],
+      ['root session id', rootSessionID],
+      ['permission child id', permissionChild.id],
+      ['tool child id', toolChild.id],
+      ['isolated root path', instance.root],
+    ];
+    assertNoForbiddenValues(JSON.stringify(inspected.spans), forbidden, 'Phoenix GraphQL spans (#55)');
+
+    const [popup] = await Promise.all([context.waitForEvent('page'), link.click()]);
+    t.after(() => popup.close().catch(() => {}));
+    await popup.waitForLoadState('domcontentloaded');
+    await popup.waitForURL(url => url.origin === phoenix.baseURL
+      && !url.pathname.startsWith('/redirects/traces/'), { timeout: 30000 });
+    assertResolvedPhoenixTraceURL(popup.url(), {
+      baseURL: phoenix.baseURL,
+      projectGlobalID: inspected.projectGlobalID,
+      traceGlobalID: inspected.traceGlobalID,
+      traceID: expectedTraceID,
+    });
+    await popup.waitForFunction(() => {
+      const text = document.body?.innerText ?? '';
+      return text.includes('tool-attempt') && text.includes('wait');
+    }, null, { timeout: 30000 });
+    const viewerText = await popup.evaluate(() => document.body?.innerText ?? '');
+    assertNoForbiddenValues(viewerText, forbidden, 'Phoenix viewer tab (#55)');
+
+    assert.equal(await hashCapture(instance.captureDirectory), captureHashBefore,
+      'manual export (#55) altered the capture journal');
+    assert.equal(instance.simulationLog().split('\n').filter(Boolean).length, trafficBefore,
+      'manual export (#55) dispatched synthetic model traffic');
   });

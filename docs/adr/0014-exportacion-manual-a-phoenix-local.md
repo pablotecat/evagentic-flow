@@ -159,7 +159,8 @@ de los ADR 0005 y 0007: las conserva.
   de modelo completos con listas resumidas de herramientas y skills permitidas). No cubre
   ni finge cobertura de spans individuales por acción de sesión (intentos de herramienta,
   esperas externas o desglose de acciones por sesión), cuyo alcance pertenece a la issue
-  separada #55.
+  separada #55 y se decide en
+  [ADR 0016](0016-explorar-acciones-esperas-y-fallos.md).
 - **Habilitación productiva:** sigue fuera de este corte; hoy sólo las pruebas pasan el
   parámetro `phoenix` a `startApp`.
 - **Retención a 24 horas (#52):** la persistencia en reinicios de prueba y el borrado en
