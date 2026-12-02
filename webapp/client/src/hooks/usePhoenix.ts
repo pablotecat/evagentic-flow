@@ -1,0 +1,98 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, isApiFailure } from '../api/client';
+import type { PhoenixState, PhoenixTraceRef } from '../api/types';
+
+export type PhoenixPanelState = {
+  enabled: boolean;
+  closed: boolean;
+  trace: PhoenixTraceRef | null;
+  sending: boolean;
+  error: string | null;
+  send: () => void;
+};
+
+type Loaded = { executionId: string; enabled: boolean; closed: boolean; trace: PhoenixTraceRef | null };
+type ScopedError = { executionId: string; reason: string };
+
+export function usePhoenix(executionId: string, terminal: boolean): PhoenixPanelState {
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [sendingFor, setSendingFor] = useState<string | null>(null);
+  const [scopedError, setScopedError] = useState<ScopedError | null>(null);
+  const [nonce, setNonce] = useState(0);
+  const activeExecutionRef = useRef(executionId);
+  const loadSeqRef = useRef(0);
+  const sendSeqRef = useRef(0);
+  activeExecutionRef.current = executionId;
+
+  useEffect(() => {
+    sendSeqRef.current += 1;
+    setSendingFor(null);
+    setScopedError(null);
+    setLoaded(null);
+  }, [executionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const targetId = executionId;
+    const seq = ++loadSeqRef.current;
+    if (!terminal) {
+      setLoaded(null);
+      return () => { cancelled = true; };
+    }
+    void (async () => {
+      try {
+        const body = await api<PhoenixState>(`/api/executions/${encodeURIComponent(targetId)}/phoenix`);
+        if (!cancelled && activeExecutionRef.current === targetId && loadSeqRef.current === seq) {
+          setLoaded({ executionId: targetId, enabled: true, closed: body.closed, trace: body.trace ?? null });
+        }
+      } catch {
+        if (!cancelled && activeExecutionRef.current === targetId && loadSeqRef.current === seq) {
+          setLoaded({ executionId: targetId, enabled: false, closed: false, trace: null });
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [executionId, terminal, nonce]);
+
+  const sending = sendingFor === executionId;
+
+  const send = useCallback(() => {
+    if (sendingFor === executionId) return;
+    const targetId = executionId;
+    const seq = ++sendSeqRef.current;
+    setSendingFor(targetId);
+    setScopedError(null);
+    void (async () => {
+      try {
+        await api(`/api/executions/${encodeURIComponent(targetId)}/phoenix/export`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+      } catch (failure) {
+        if (activeExecutionRef.current === targetId && sendSeqRef.current === seq) {
+          const body = isApiFailure(failure) ? failure.body : null;
+          const reason = typeof body?.reason === 'string' ? body.reason
+            : typeof body?.error === 'string' ? body.error : 'unknown';
+          setScopedError({ executionId: targetId, reason });
+        }
+      } finally {
+        if (activeExecutionRef.current === targetId && sendSeqRef.current === seq) {
+          setSendingFor(null);
+          setNonce(current => current + 1);
+        }
+      }
+    })();
+  }, [executionId, sendingFor]);
+
+  const currentLoaded = loaded?.executionId === executionId ? loaded : null;
+  const currentError = scopedError?.executionId === executionId ? scopedError.reason : null;
+
+  return {
+    enabled: currentLoaded?.enabled ?? false,
+    closed: currentLoaded?.closed ?? false,
+    trace: currentLoaded?.trace ?? null,
+    sending,
+    error: currentError,
+    send,
+  };
+}

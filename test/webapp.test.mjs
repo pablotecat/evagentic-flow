@@ -9,6 +9,8 @@ import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { eventually, fixture, records } from './support/instance.mjs';
 import { appFetch, createExecution, executionDetail, launchExecution, launchWebapp, replyInteraction } from './support/webapp.mjs';
+import { PHOENIX_ALLOWED_ATTRIBUTES, PHOENIX_SPAN_NAMES,
+  startPhoenixReceiver } from './support/phoenix-receiver.mjs';
 import { startApp } from '../webapp/server.mjs';
 import { createEvaluationReader } from '../webapp/evaluation.mjs';
 
@@ -1785,4 +1787,141 @@ test('las rúbricas y evaluaciones leen fixtures sintéticos de sólo lectura si
   const brokenRubrics = (await appFetch(app, '/api/rubrics')).body;
   assert.equal(brokenRubrics.state, 'read-error');
   assert.equal(brokenRubrics.rubrics, null);
+});
+
+test('la exportación manual a Phoenix aísla la proyección y no altera la evidencia', { timeout: 420000 }, async t => {
+  const instance = await fixture(t, { simulation: true, modelCost: { input: 1, output: 2 },
+    config: { secrets: ['synthetic-secret-42'] } });
+  const receiver = await startPhoenixReceiver(t, { find: true });
+  const plain = await launchWebapp(t, instance);
+  const created = await createExecution(plain.app, 'phoenix-54-uno',
+    'Encargo sintético de Phoenix. SYNTHETIC_USAGE_A clave synthetic-secret-42.');
+  assert.equal(created.status, 201);
+  const executionId = created.body.execution.id;
+  const promptMessageID = await eventually(async () => {
+    const detail = await executionDetail(plain.app, executionId);
+    return detail.body.execution.status === 'succeeded' && detail.body.execution.promptMessageID !== null
+      ? detail.body.execution.promptMessageID : undefined;
+  }, 'phoenix export execution did not complete', 240000);
+  const rootSessionID = (await executionDetail(plain.app, executionId)).body.execution.sessionID;
+  const disabledExport = await appFetch(plain.app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
+  assert.equal(disabledExport.status, 403);
+  assert.equal(disabledExport.body.error, 'phoenix-not-enabled');
+  const disabledState = await appFetch(plain.app, `/api/executions/${executionId}/phoenix`);
+  assert.equal(disabledState.status, 403);
+  assert.equal(disabledState.body.error, 'phoenix-not-enabled');
+  const dataDirectory = plain.app.config.dataDirectory;
+  await plain.app.close();
+
+  await writeFile(join(dataDirectory, 'index-review-required'), 'unclean\n');
+  const degraded = await startApp({ configPath: plain.configPath, phoenix: { baseURL: receiver.baseURL,
+    syntheticProviders: ['synthetic'], labels: { providers: ['synthetic'], models: ['synthetic/synthetic'] } } });
+  const degradedExport = await appFetch(degraded, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
+  assert.equal(degradedExport.status, 503);
+  assert.equal(degradedExport.body.error, 'index-review-required');
+  const degradedState = await appFetch(degraded, `/api/executions/${executionId}/phoenix`);
+  assert.equal(degradedState.status, 503);
+  assert.equal(degradedState.body.error, 'index-review-required');
+  assert.equal(receiver.requests.length, 0);
+  await degraded.close();
+  await rm(join(dataDirectory, 'index-review-required'));
+
+  const app = await startApp({ configPath: plain.configPath, phoenix: { baseURL: receiver.baseURL,
+    syntheticProviders: ['synthetic'], labels: { providers: ['synthetic'], models: ['synthetic/synthetic'] } } });
+  t.after(() => app.close());
+
+  const journalBefore = JSON.stringify(await records(instance.captureDirectory));
+  const trafficBefore = instance.simulationLog().split('\n').filter(Boolean).length;
+  receiver.state.find = false;
+  const denied = await appFetch(app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
+  assert.equal(denied.status, 502);
+  assert.equal(denied.body.error, 'export-unconfirmed');
+  assert.equal(denied.body.reason, 'trace-not-verified');
+  const deniedState = await appFetch(app, `/api/executions/${executionId}/phoenix`);
+  assert.equal(deniedState.body.closed, true);
+  assert.equal(deniedState.body.query, 'trace-not-verified');
+  assert.equal(deniedState.body.trace, null);
+
+  receiver.state.find = true;
+  const sent = await appFetch(app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
+  assert.equal(sent.status, 200);
+  const traceID = sent.body.phoenix.traceID;
+  assert.match(traceID, /^[0-9a-f]{32}$/);
+  assert.equal(sent.body.phoenix.viewerURL, `${receiver.baseURL}/redirects/traces/${traceID}`);
+  const linked = await appFetch(app, `/api/executions/${executionId}/phoenix`);
+  assert.equal(linked.body.query, 'verified');
+  assert.equal(linked.body.trace.traceID, traceID);
+  assert.equal(linked.body.trace.viewerURL, `${receiver.baseURL}/redirects/traces/${traceID}`);
+
+  const exports = receiver.requests.filter(request => request.url === '/v1/traces');
+  assert.equal(exports.length, 2);
+  assert.equal(exports.at(-1).contentType, 'application/x-protobuf');
+  const payload = exports.at(-1).decoded;
+  const spans = payload.resourceSpans[0].scopeSpans[0].spans;
+  assert.ok(spans.length >= 3);
+  for (const span of spans) {
+    assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected span name ${span.name}`);
+    assert.equal(span.traceId, traceID);
+    assert.match(span.spanId, /^[0-9a-f]{16}$/);
+    assert.ok(BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
+    for (const attribute of span.attributes) {
+      assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(attribute.key), `unexpected attribute ${attribute.key}`);
+      assert.notEqual(attribute.key, 'llm.token_count.total');
+    }
+    assert.ok(span.parentSpanId === undefined || /^[0-9a-f]{16}$/.test(span.parentSpanId));
+  }
+  const sameIdentitySpans = exports.map(request => request.decoded.resourceSpans[0].scopeSpans[0].spans[0].traceId);
+  assert.ok(new Set(sameIdentitySpans).size === 1, 'the same execution exported two trace identities');
+  const serialized = [
+    ...exports.map(request => JSON.stringify(request.decoded)),
+    ...exports.map(request => request.raw.toString('latin1')),
+    ...receiver.requests.filter(request => request.body).map(request => request.body),
+  ].join('\n');
+  for (const forbidden of ['synthetic-secret-42', 'Encargo sintético de Phoenix', rootSessionID,
+    promptMessageID, 'SYNTHETIC_USAGE_A', instance.root, 'synthetic-header-secret']) {
+    assert.ok(!serialized.includes(forbidden), `the exported trace leaked ${forbidden}`);
+  }
+  const modelSteps = spans.filter(span => span.name === 'model-step');
+  const withModel = modelSteps.filter(span => span.attributes.some(attribute =>
+    attribute.key === 'llm.model_name' && attribute.value.stringValue === 'synthetic/synthetic'));
+  assert.ok(withModel.length >= 1, 'the minimal trace lost the model identity');
+  assert.ok(modelSteps.some(span => span.attributes.some(attribute =>
+    attribute.key === 'llm.token_count.prompt')), 'the minimal trace lost normalized tokens');
+  assert.ok(modelSteps.some(span => span.attributes.some(attribute =>
+    attribute.key === 'evagentic.opencode_cost_estimate_usd')), 'the minimal trace lost the cost estimate');
+  assert.ok(modelSteps.some(span => span.attributes.some(attribute =>
+    attribute.key === 'evagentic.cost_basis')), 'the cost estimate lost its opencode provenance');
+
+  assert.equal(JSON.stringify(await records(instance.captureDirectory)), journalBefore,
+    'the manual export altered the capture journal');
+  assert.equal(instance.simulationLog().split('\n').filter(Boolean).length, trafficBefore,
+    'the manual export dispatched synthetic traffic');
+
+  await receiver.close();
+  const unreachable = await appFetch(app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
+  assert.equal(unreachable.status, 502);
+  assert.equal(unreachable.body.reason, 'phoenix-unreachable');
+  const unreachableState = await appFetch(app, `/api/executions/${executionId}/phoenix`);
+  assert.equal(unreachableState.body.query, 'phoenix-unreachable');
+  assert.equal(unreachableState.body.trace, null);
+  const detail = await executionDetail(app, executionId);
+  assert.equal(detail.status, 200);
+  assert.ok(detail.body.capture.readable);
+  assert.equal(detail.body.conversation.entries[0].text,
+    'Encargo sintético de Phoenix. SYNTHETIC_USAGE_A clave [REDACTED].');
+  assert.equal(JSON.stringify(await records(instance.captureDirectory)), journalBefore,
+    'a broken export altered the capture journal');
+
+  const held = await createExecution(app, 'phoenix-54-held', 'SYNTHETIC_HELD_ADMISSION');
+  assert.equal(held.status, 201);
+  await eventually(async () => (await executionDetail(app, held.body.execution.id))
+    .body.execution.sessionID !== null, 'held execution did not confirm its root session');
+  const beforeClosureExport = await appFetch(app,
+    `/api/executions/${held.body.execution.id}/phoenix/export`, { method: 'POST' });
+  assert.equal(beforeClosureExport.status, 409);
+  assert.equal(beforeClosureExport.body.error, 'execution-not-closed');
+  const beforeClosureState = await appFetch(app, `/api/executions/${held.body.execution.id}/phoenix`);
+  assert.equal(beforeClosureState.status, 200);
+  assert.equal(beforeClosureState.body.closed, false);
+  assert.equal(beforeClosureState.body.trace, null);
 });

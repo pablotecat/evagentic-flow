@@ -6,8 +6,9 @@ import { useTrace } from '../hooks/useTrace';
 import { InteractionStateProvider } from '../hooks/useInteractionState';
 import { EXECUTION_TABS, navigate, type ExecutionTab } from '../router/hash';
 import { noticeClass } from '../lib/ui';
-import { STOP_ERRORS } from '../lib/labels';
+import { isTerminal, STOP_ERRORS } from '../lib/labels';
 import { ExecutionHeader } from './ExecutionHeader';
+import { PhoenixPanel } from './PhoenixPanel';
 import { PriorityBanner } from './PriorityBanner';
 import { ConversationTab, type FocusRequest } from './ConversationTab';
 import { DeliverablesTab } from './DeliverablesTab';
@@ -95,6 +96,7 @@ export function ExecutionView({ id, tab, session, engineReachable }: Props) {
       <InteractionStateProvider id={id} reload={reload}>
         <div className="z-20 -mx-4 border-b border-slate-200 bg-slate-50/95 px-4 pb-2 pt-6 backdrop-blur sm:-mx-6 sm:px-6 lg:sticky lg:top-0 lg:pt-8 dark:border-slate-800 dark:bg-slate-950/95">
           <ExecutionHeader detail={detail} session={session} stopping={stopping} onStop={() => { void requestStop(); }} />
+          <PhoenixPanel executionId={execution.id} terminal={isTerminal(execution.status)} />
           <PriorityBanner
             detail={detail}
             engineReachable={engineReachable}
