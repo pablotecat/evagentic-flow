@@ -2034,7 +2034,8 @@ const metricsFixture = () => ({
         error: { type: 'http-error', message: 'demasiadas peticiones sintéticas', status: 429 },
         tokens: null, costUSD: null, scheduledDelayMs: 250, actualWaitMs: null, evidence: evRef(43, 'evt-retry-1', 'session.step.ended') }],
       results: [],
-      omissions: ['multiple-step-results-not-collapsed', 'multiple-dispatches-body-duration-not-attributable'],
+      omissions: ['multiple-step-results-not-collapsed', 'multiple-dispatches-body-duration-not-attributable',
+        'first-fragment-order-not-established'],
     }),
   ],
   measurements: [{
@@ -2123,7 +2124,7 @@ test('UI: Métricas en tabla con tokens desglosados, desconocidos sin cero, cons
   assert.ok(detailsText.includes('429'));
   assert.ok(detailsText.includes('consumo y espera real por intento desconocidos'));
   assert.ok(detailsText.includes('Fuente de duración: opencode.event.session.step.started.started-to-terminal.sourceTime'));
-  assert.ok(detailsText.includes('Tiempo hasta el primer fragmento observado: desconocido'));
+  assert.ok(detailsText.includes('Tiempo hasta el primer fragmento observado: desconocido (asociación u orden no acreditados)'));
 
   await page.locator('details[data-metric-details] summary').nth(0).click();
   const firstDetailsText = await page.locator('details[data-metric-details]').nth(0).innerText();

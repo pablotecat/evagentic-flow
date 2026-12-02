@@ -234,6 +234,12 @@ const matchesReaderStep = (span, readerStep) => {
     if (attrs['evagentic.cost_basis'] !== 'runtime-estimate-not-invoice') return false;
     if (attrs['evagentic.cost_source'] !== readerStep.costUSD.source) return false;
   }
+  if (typeof readerStep.firstFragmentMs === 'number' && Number.isFinite(readerStep.firstFragmentMs)
+    && readerStep.firstFragmentMs >= 0) {
+    if (attrs['evagentic.time_to_first_fragment_ms'] !== Math.trunc(readerStep.firstFragmentMs)) return false;
+  } else if (Object.hasOwn(attrs, 'evagentic.time_to_first_fragment_ms')) {
+    return false;
+  }
   return true;
 };
 
@@ -299,6 +305,8 @@ test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, mod
     assert.ok(emittedReaderSteps.length >= 1, 'independent reader did not observe any emitted model-step');
     assert.ok(emittedReaderSteps.some(row => row.tokens?.status !== 'unknown' && row.costUSD?.status !== 'unknown'),
       'independent reader did not observe model-step consumption metrics');
+    assert.ok(emittedReaderSteps.some(row => typeof row.firstFragmentMs === 'number'),
+      'independent reader did not accredit any first-fragment interval');
 
     const inspected = await queryPhoenixTrace(phoenix, expectedTraceID);
     for (const span of inspected.spans) {
@@ -328,6 +336,7 @@ test('Phoenix real: envío manual acreditado, traza exacta en otra pestaña, mod
     const forbidden = [
       ['synthetic secret', 'synthetic-secret-42'],
       ['prompt text', 'Encargo sintético de Phoenix real'],
+      ['assistant fragment text', 'Respuesta autorizada'],
       ['scenario marker', 'SYNTHETIC_USAGE_A'],
       ['root session id', rootSessionID],
       ['prompt message id', promptMessageID],

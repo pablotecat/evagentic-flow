@@ -108,6 +108,19 @@ const dispatchesRetriesCell = (step: ModelStep): string => {
 const scheduledDelayText = (value: number | null | undefined): string =>
   value === null || value === undefined ? 'desconocida' : `${value} ms`;
 
+const firstFragmentText = (step: ModelStep): string => {
+  if (step.firstFragmentMs !== null && step.firstFragmentMs !== undefined) {
+    return `${step.firstFragmentMs} ms`;
+  }
+  if (step.omissions?.includes('first-fragment-not-observed')) {
+    return 'desconocido (sin fragmento observado)';
+  }
+  if (step.omissions?.includes('first-fragment-order-not-established')) {
+    return 'desconocido (asociación u orden no acreditados)';
+  }
+  return 'desconocido';
+};
+
 const pendingInboxLabel = (state: string): string => {
   if (state === 'unknown') {
     return 'Admisión con resolución observada sin orden acreditado (estado desconocido)';
@@ -320,9 +333,7 @@ export function TraceMetricsView({ trace }: Props) {
                       {isoOrUnobserved(step.streamedAt)} · fin {isoOrUnobserved(step.endedAt)}
                     </p>
                     <p data-metric-first-fragment>
-                      Tiempo hasta el primer fragmento observado:{' '}
-                      {step.firstFragmentMs === null || step.firstFragmentMs === undefined
-                        ? 'desconocido' : `${step.firstFragmentMs} ms`}
+                      Tiempo hasta el primer fragmento observado: {firstFragmentText(step)}
                       {' '}(desde el inicio observado del despacho; no es TTFT ni tiempo hasta el renderizado)
                     </p>
                     <p>

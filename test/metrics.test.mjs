@@ -51,13 +51,12 @@ test('las métricas concurrentes conservan mensaje, fuente y alcance sin reparti
       assert.ok(step.providerBodyMs >= 0);
       const hasFragment = evidence
         .some(row => row.messageID === step.messageID && row.type === 'session.text.delta');
+      assert.ok(hasFragment, 'the synthetic streaming scenario must produce at least one text delta');
       assert.equal(step.firstFragmentAt !== null, hasFragment,
         'the first fragment is observed exactly when a delta of that message exists');
-      if (hasFragment) {
-        assert.ok(step.firstFragmentMs >= 0, 'first fragment observed after the measured dispatch start');
-        assert.ok(step.firstFragmentMs <= step.providerBodyMs,
-          'the first fragment is observed at or before the end of the provider body');
-      }
+      assert.ok(step.firstFragmentMs >= 0, 'first fragment observed after the measured dispatch start');
+      assert.ok(step.firstFragmentMs <= step.providerBodyMs,
+        'the first fragment is observed at or before the end of the provider body');
       assert.equal(step.skillConsumption, null);
       assert.ok(evidence.some(row => row.messageID === step.messageID && row.measurement?.tokens?.input === input));
     }

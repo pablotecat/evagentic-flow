@@ -350,6 +350,92 @@ test('el intervalo al primer fragmento exige despacho único medido y tiempos co
     assert.equal(foreign.firstFragmentMs, null);
     assert.ok(foreign.omissions.includes('first-fragment-not-observed'));
   }
+
+  const textBoundsOnly = stepOf(await capture(baseRows([
+    event('session.text.started', { status: 'omitted', sourceTime: 120, sourceSequence: null,
+      sourceVersion: null, sourceAggregateID: null, measurement: null, omissions: ['event-payload-not-captured'] }),
+    event('session.text.ended', { status: 'omitted', sourceTime: 145, sourceSequence: null,
+      sourceVersion: null, sourceAggregateID: null, measurement: null, omissions: ['event-payload-not-captured'] }),
+  ])));
+  assert.equal(textBoundsOnly.firstFragmentAt, null);
+  assert.equal(textBoundsOnly.firstFragmentMs, null);
+  assert.ok(textBoundsOnly.omissions.includes('first-fragment-not-observed'));
+  assert.ok(!textBoundsOnly.omissions.includes('first-fragment-order-not-established'));
+
+  const writeTimeNotSubstitute = stepOf(await capture(baseRows([delta(90, { observedAt: 125 })])));
+  assert.equal(writeTimeNotSubstitute.firstFragmentAt, 90);
+  assert.equal(writeTimeNotSubstitute.firstFragmentMs, null);
+  assert.ok(writeTimeNotSubstitute.omissions.includes('first-fragment-order-not-established'));
+
+  const writeTimeIgnoredWhenValid = stepOf(await capture(baseRows([delta(125, { observedAt: 500 })])));
+  assert.equal(writeTimeIgnoredWhenValid.firstFragmentAt, 125);
+  assert.equal(writeTimeIgnoredWhenValid.firstFragmentMs, 25);
+
+  const hiddenRetry = stepOf(await capture(baseRows([
+    event('session.step.retried', { sourceTime: 120, sourceSequence: 4, retry: { kind: 'model', attempt: 1, at: 122,
+      error: { type: 'rate-limit', message: 'Synthetic retry', status: 429 } } }),
+    delta(125),
+  ])));
+  assert.equal(hiddenRetry.firstFragmentAt, 125);
+  assert.equal(hiddenRetry.firstFragmentMs, null);
+  assert.ok(hiddenRetry.omissions.includes('first-fragment-order-not-established'));
+
+  const multipleStreams = stepOf(await capture([
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: 2 }),
+    event('session.step.streamed', { measurement: stream, sourceTime: 155, sourceSequence: 3 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 4 }),
+    delta(125),
+  ]));
+  assert.equal(multipleStreams.firstFragmentAt, 125);
+  assert.equal(multipleStreams.firstFragmentMs, null);
+  assert.ok(multipleStreams.omissions.includes('multiple-step-streams-not-collapsed'));
+  assert.ok(multipleStreams.omissions.includes('first-fragment-order-not-established'));
+
+  const multipleResults = stepOf(await capture([
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.step.streamed', { measurement: stream, sourceTime: 150, sourceSequence: 2 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 3 }),
+    event('session.step.ended', { measurement, sourceTime: 170, sourceSequence: 4 }),
+    delta(125),
+  ]));
+  assert.equal(multipleResults.firstFragmentAt, 125);
+  assert.equal(multipleResults.firstFragmentMs, null);
+  assert.ok(multipleResults.omissions.includes('multiple-step-results-not-collapsed'));
+  assert.ok(multipleResults.omissions.includes('first-fragment-order-not-established'));
+
+  const differentCapture = stepOf(await capture(baseRows(), [delta(125)]));
+  assert.equal(differentCapture.firstFragmentAt, 125);
+  assert.equal(differentCapture.firstFragmentMs, null);
+  assert.ok(differentCapture.omissions.includes('first-fragment-order-not-established'));
+
+  const mixedCaptures = stepOf(await capture(baseRows([delta(125)]), [delta(130)]));
+  assert.equal(mixedCaptures.firstFragmentAt, null);
+  assert.equal(mixedCaptures.firstFragmentMs, null);
+  assert.ok(mixedCaptures.omissions.includes('first-fragment-order-not-established'));
+  assert.ok(!mixedCaptures.omissions.includes('first-fragment-not-observed'));
+
+  const afterStream = stepOf(await capture(baseRows([delta(155)])));
+  assert.equal(afterStream.firstFragmentAt, 155);
+  assert.equal(afterStream.firstFragmentMs, null);
+  assert.ok(afterStream.omissions.includes('first-fragment-order-not-established'));
+
+  const afterEnd = stepOf(await capture([
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 2 }),
+    delta(170),
+  ]));
+  assert.equal(afterEnd.firstFragmentAt, 170);
+  assert.equal(afterEnd.firstFragmentMs, null);
+  assert.ok(afterEnd.omissions.includes('first-fragment-order-not-established'));
+
+  const withoutStreamValid = stepOf(await capture([
+    event('session.step.started', { measurement: start, sourceTime: 110 }),
+    event('session.step.ended', { measurement, sourceTime: 160, sourceSequence: 2 }),
+    delta(125),
+  ]));
+  assert.equal(withoutStreamValid.firstFragmentAt, 125);
+  assert.equal(withoutStreamValid.firstFragmentMs, 25);
 });
 
 test('entrega y cancelación resuelven solo su identidad por secuencia aunque sus diarios se lean antes', async () => {

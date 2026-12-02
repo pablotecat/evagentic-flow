@@ -148,6 +148,8 @@ function validProjection({ stage, source, value }) {
 }
 
 const elapsed = (start, end) => start !== null && end !== null && end >= start ? end - start : null;
+const messageKey = row => row.projectID && row.sessionID && row.messageID
+  ? JSON.stringify([row.projectID, row.sessionID, row.messageID]) : null;
 const sourceBefore = (a, b) => a.projectID && a.projectID === b.projectID && a.sessionID && a.sessionID === b.sessionID
   && a.sourceAggregateID && a.sourceAggregateID === b.sourceAggregateID
   && a.sourceSequence !== null && b.sourceSequence !== null && a.sourceSequence < b.sourceSequence;
@@ -177,10 +179,10 @@ function printMetrics(rows, allRows) {
   const waits = new Map();
   const segments = new Map();
   for (const row of rows) {
-    if (row.type === 'session.text.delta' && row.projectID && row.sessionID && row.messageID) {
-      const fragmentKey = JSON.stringify([row.projectID, row.sessionID, row.messageID]);
-      if (!fragments.has(fragmentKey)) fragments.set(fragmentKey, []);
-      fragments.get(fragmentKey).push(row);
+    const identityKey = messageKey(row);
+    if (row.type === 'session.text.delta' && identityKey) {
+      if (!fragments.has(identityKey)) fragments.set(identityKey, []);
+      fragments.get(identityKey).push(row);
     }
     if (['recorder.gap', 'recorder.failed'].includes(row.type)) {
       segments.set(row.captureID, (segments.get(row.captureID) ?? 0) + 1);
@@ -192,8 +194,7 @@ function printMetrics(rows, allRows) {
         reason: null, error: null, pendingWork: null, evidence: [ref(row)],
         omissions: [...row.omissions, 'lifecycle-payload-not-observed'] });
     }
-    const complete = row.projectID && row.sessionID && row.messageID;
-    const key = JSON.stringify(complete ? [row.projectID, row.sessionID, row.messageID] : [row.captureID, row.arrival]);
+    const key = identityKey ?? JSON.stringify([row.captureID, row.arrival]);
     if (/^session\.step\.(started|streamed|ended|failed)$/.test(row.type) || row.retry) {
       let step = steps.get(key);
       if (!step) {
@@ -205,7 +206,7 @@ function printMetrics(rows, allRows) {
           durationSource: 'opencode.event.session.step.started.started-to-terminal.sourceTime',
           skillConsumption: null, dispatches: [], retries: [], results: [], evidence: [],
           startRows: [], streamRows: [], endRows: [],
-          omissions: complete ? [] : ['incomplete-step-identity'] };
+          omissions: identityKey ? [] : ['incomplete-step-identity'] };
         steps.set(key, step);
       }
       step.evidence.push(ref(row)); step.omissions.push(...row.omissions);
@@ -285,16 +286,26 @@ function printMetrics(rows, allRows) {
       && (!row.measurement || row.measurement.startedAt <= end.sourceTime)) ? elapsed(step.startedAt, step.endedAt) : null;
     step.providerBodyMs = startRows.length === 1 && stream && sourceBefore(first, stream)
       ? elapsed(step.startedAt, step.streamedAt) : null;
-    const fragmentRows = step.projectID && step.sessionID && step.messageID
-      ? fragments.get(JSON.stringify([step.projectID, step.sessionID, step.messageID])) ?? [] : [];
-    const firstFragment = fragmentRows.length
-      ? fragmentRows.reduce((earliest, row) => row.sourceTime < earliest.sourceTime ? row : earliest) : null;
+    const stepKey = messageKey(step);
+    const fragmentRows = stepKey ? fragments.get(stepKey) ?? [] : [];
+    const fragmentCaptures = new Set(fragmentRows.map(row => row.captureID));
+    const firstFragment = fragmentRows.length && fragmentCaptures.size === 1
+      ? fragmentRows.reduce((earliest, row) => row.sourceTime < earliest.sourceTime ? row : earliest)
+      : null;
     step.firstFragmentAt = firstFragment?.sourceTime ?? null;
-    step.firstFragmentMs = startRows.length === 1 && firstFragment && step.startedAt !== null
-      && firstFragment.sourceTime >= step.startedAt ? firstFragment.sourceTime - step.startedAt : null;
+    const compatibleBounds = first && firstFragment
+      && !(step.providerBodyMs !== null && stream.captureID === first.captureID
+        && firstFragment.sourceTime > step.streamedAt)
+      && !(step.elapsedMs !== null && end.captureID === first.captureID
+        && firstFragment.sourceTime > step.endedAt);
+    step.firstFragmentMs = startRows.length === 1 && compatibleBounds
+      && step.retries.length === 0 && streamRows.length <= 1 && endRows.length <= 1
+      && firstFragment.captureID === first.captureID
+      ? elapsed(step.startedAt, firstFragment.sourceTime) : null;
     if (firstFragment) step.evidence.push(ref(firstFragment));
+    else if (fragmentRows.length) step.evidence.push(...fragmentRows.map(ref));
     else step.omissions.push('first-fragment-not-observed');
-    if (firstFragment && step.firstFragmentMs === null) {
+    if (fragmentRows.length && step.firstFragmentMs === null) {
       step.omissions.push('first-fragment-order-not-established');
     }
     if (first && end && step.startedAt !== null && step.elapsedMs === null) step.omissions.push('step-duration-order-not-established');
@@ -329,9 +340,9 @@ function printMetrics(rows, allRows) {
     state: wait.startedAt !== null && wait.endedAt === null ? 'waiting-external-decision' : 'not-waiting-or-unknown' });
   const inbox = new Map();
   for (const row of rows) {
-    if (row.sourceVersion !== 1 || !row.projectID || !row.sessionID || !row.messageID) continue;
+    const key = messageKey(row);
+    if (row.sourceVersion !== 1 || !key) continue;
     if (!['session.inbox.enqueued', 'session.inbox.delivered', 'session.inbox.cancelled'].includes(row.type)) continue;
-    const key = JSON.stringify([row.projectID, row.sessionID, row.messageID]);
     if (!inbox.has(key)) inbox.set(key, { admissions: [], resolutions: [] });
     const item = inbox.get(key);
     (row.type === 'session.inbox.enqueued' ? item.admissions : item.resolutions).push(row);
