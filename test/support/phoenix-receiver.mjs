@@ -26,6 +26,7 @@ export const PHOENIX_ALLOWED_ATTRIBUTES = new Set([
   'evagentic.wait_kind',
   'evagentic.open_waits',
   'evagentic.waits_without_observed_start',
+  'evagentic.waits_without_valid_interval',
   'tool.name',
   'llm.model_name',
   'evagentic.provider',

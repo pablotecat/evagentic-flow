@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createEngine } from './engine.mjs';
 import { commandMetadata, createStore, isTerminal } from './store.mjs';
-import { latestLifecycle, readRows, readSession, readTrace, readDeliverables } from './evidence.mjs';
+import { latestLifecycle, readRows, readSession, readTrace, readTreeToolAttempts, readDeliverables } from './evidence.mjs';
 import { createEvaluationReader } from './evaluation.mjs';
 import { createPhoenix, phoenixTraceID, phoenixEligibility, projectPhoenixTrace,
   sendPhoenixTrace, verifyPhoenixTrace, phoenixViewerURL } from './phoenix.mjs';
@@ -725,10 +725,14 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       }
       const trace = await readTrace(config.captureDirectory, execution.sessionID, null);
       if (!trace.ok) return json(response, 503, { error: 'evidence-unavailable' });
+      const treeTools = await readTreeToolAttempts(config.captureDirectory, execution.sessionID);
+      if (!treeTools.ok) return json(response, 503, { error: 'evidence-unavailable' });
       if (!phoenixEligibility(phoenixExporter, trace, execution).ok) {
         return json(response, 422, { error: 'execution-not-synthetic' });
       }
-      const projection = projectPhoenixTrace({ execution, evidence, trace, phoenix: phoenixExporter });
+      const projection = projectPhoenixTrace({
+        execution, evidence, trace, toolAttempts: treeTools.attempts, phoenix: phoenixExporter,
+      });
       if (!projection.ok) return json(response, 503, { error: 'evidence-unavailable' });
       const sent = await sendPhoenixTrace(phoenixExporter, projection);
       if (!sent.ok) return json(response, 502, { error: 'export-unconfirmed', reason: sent.reason });

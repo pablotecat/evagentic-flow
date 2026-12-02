@@ -537,6 +537,164 @@ test('los vocabularios cerrados de acciones y esperas filtran valores no reconoc
     { stringValue: 'not-observed' });
 });
 
+test('proyecta intentos de hijos del árbol, distingue skills observadas de disponibles/admitidas y no inventa filiación ni tasas', () => {
+  const phoenixWithSkills = createPhoenix({
+    baseURL: 'http://127.0.0.1:6100',
+    syntheticProviders: ['synthetic'],
+    labels: {
+      providers: ['synthetic'],
+      models: ['synthetic/model-a'],
+      tools: ['synthetic.actions.inspect'],
+      skills: ['observed', 'available_only', 'admitted_only'],
+    },
+  });
+  const treeTrace = {
+    ...trace,
+    tools: { attempts: [
+      toolAttempt('ses_ROOTAAAA', { callID: 'cal_root_only', calledAt: 1700000001300, endedAt: 1700000001500 }),
+    ] },
+    skills: {
+      observed: [{ sessionID: 'ses_CHILDAABB', skill: { id: 'observed' } }],
+      admitted: [{ sessionID: 'ses_ROOTAAAA', value: ['admitted_only'] }],
+      available: [{ sessionID: 'ses_ROOTAAAA', value: [{ id: 'available_only' }] }],
+    },
+    metrics: {
+      steps: [
+        step('ses_ROOTAAAA', { messageID: 'msg_blocked', finish: 'content-filter', outcome: 'ended' }),
+      ],
+      measurements: [],
+    },
+  };
+  const treeToolAttempts = [
+    toolAttempt('ses_ROOTAAAA', { callID: 'cal_root_only', calledAt: 1700000001300, endedAt: 1700000001500 }),
+    toolAttempt('ses_CHILDAABB', { callID: 'cal_child_1', outcome: 'error',
+      calledAt: 1700000001400, endedAt: 1700000001600 }),
+    toolAttempt('ses_SIBLINGAA', { callID: 'cal_sibling_1', outcome: 'success',
+      calledAt: 1700000001500, endedAt: 1700000001700 }),
+  ];
+  const projection = projectPhoenixTrace({
+    execution, evidence, trace: treeTrace, toolAttempts: treeToolAttempts, phoenix: phoenixWithSkills,
+  });
+  assert.ok(projection.ok);
+  const spans = projection.payload.resourceSpans[0].scopeSpans[0].spans;
+  const valueOf = (span, key) => span.attributes.find(attribute => attribute.key === key)?.value;
+  const sessionByRelation = relation => spans.find(span => span.name === 'session'
+    && valueOf(span, 'evagentic.relation')?.stringValue === relation);
+  const rootSession = sessionByRelation('view-root');
+  const childSession = sessionByRelation('delegation-call-observed');
+  const siblingSession = sessionByRelation('parent-observed-call-unknown');
+  assert.equal(siblingSession.parentSpanId, undefined, 'parent-observed-call-unknown must not invent parentSpanId');
+  const attemptSpans = spans.filter(span => span.name === 'tool-attempt');
+  assert.equal(attemptSpans.length, 3, 'tree toolAttempts must export attempts from delegated and sibling child sessions');
+  assert.equal(attemptSpans.filter(span => span.parentSpanId === childSession.spanId).length, 1);
+  assert.equal(attemptSpans.filter(span => span.parentSpanId === siblingSession.spanId).length, 1);
+  assert.deepEqual(valueOf(childSession, 'evagentic.tools_observed'),
+    { arrayValue: { values: [{ stringValue: 'synthetic.actions.inspect' }] } });
+  assert.deepEqual(valueOf(siblingSession, 'evagentic.tools_observed'),
+    { arrayValue: { values: [{ stringValue: 'synthetic.actions.inspect' }] } });
+  assert.deepEqual(valueOf(childSession, 'evagentic.skills_observed'),
+    { arrayValue: { values: [{ stringValue: 'observed' }] } });
+  assert.equal(valueOf(rootSession, 'evagentic.skills_observed'), undefined,
+    'available or admitted skills without observed activation must not be exported as skills_observed');
+  const serialized = JSON.stringify(projection.payload);
+  assert.ok(!serialized.includes('available_only'));
+  assert.ok(!serialized.includes('admitted_only'));
+  const blockedStep = spans.find(span => span.name === 'model-step');
+  assert.deepEqual(valueOf(blockedStep, 'evagentic.finish'), { stringValue: 'content-filter' });
+  for (const span of spans) {
+    for (const attribute of span.attributes) {
+      assert.ok(!/guardrail|eval|rate|percentile/i.test(attribute.key),
+        `content-filter must not produce guardrail/eval/rate attribute ${attribute.key}`);
+    }
+  }
+});
+
+test('separa espera abierta de cerrada/inválida y evita filiación con padre ambiguo o identidad insuficiente', () => {
+  const edgeTrace = {
+    ...trace,
+    tree: {
+      sessionIDs: ['ses_ROOTAAAA', 'ses_CHILDAABB', 'ses_SIBLINGAA'],
+      nodes: [
+        trace.tree.nodes[0],
+        {
+          sessionID: 'ses_CHILDAABB',
+          isViewRoot: false,
+          agentIDs: [],
+          observedParents: ['ses_ROOTAAAA'],
+          delegations: [
+            { parentSessionID: 'ses_ROOTAAAA', callID: 'cal_del_1', evidence: {} },
+            { parentSessionID: 'ses_SIBLINGAA', callID: 'cal_del_2', evidence: {} },
+          ],
+          relation: 'delegation-call-observed',
+        },
+        {
+          sessionID: 'ses_SIBLINGAA',
+          isViewRoot: false,
+          agentIDs: [],
+          observedParents: ['ses_CHILDAABB'],
+          delegations: [
+            { parentSessionID: 'ses_ROOTAAAA', callID: 'cal_del_3', evidence: {} },
+          ],
+          relation: 'delegation-call-observed',
+        },
+      ],
+    },
+    timeline: {
+      intervals: trace.timeline.intervals,
+      waits: [
+        externalWait('ses_ROOTAAAA', { requestID: 'per_open', startedAt: 1700000002500,
+          endedAt: null, outcome: 'not-observed' }),
+        externalWait('ses_ROOTAAAA', { requestID: 'per_inverted', startedAt: 1700000002500,
+          endedAt: 1700000002100, outcome: 'replied' }),
+        externalWait('ses_ROOTAAAA', { requestID: 'per_closed_no_end', startedAt: 1700000002600,
+          endedAt: null, outcome: 'replied' }),
+        externalWait('ses_ROOTAAAA', { requestID: null, kind: 'permission',
+          startedAt: 1700000002700, endedAt: 1700000002800, outcome: 'replied' }),
+      ],
+    },
+    metrics: {
+      steps: [
+        step('ses_ROOTAAAA'),
+        step('ses_ROOTAAAA', { messageID: null, startedAt: 1700000001100, endedAt: 1700000001200 }),
+      ],
+      measurements: [],
+    },
+  };
+  const edgeAttempts = [
+    toolAttempt('ses_ROOTAAAA', { callID: null, calledAt: 1700000001300, endedAt: 1700000001500 }),
+    toolAttempt('ses_ROOTAAAA', { messageID: null, callID: 'cal_no_msg', calledAt: 1700000001600, endedAt: 1700000001800 }),
+  ];
+  const projection = projectPhoenixTrace({
+    execution, evidence, trace: edgeTrace, toolAttempts: edgeAttempts, phoenix,
+  });
+  assert.ok(projection.ok);
+  const spans = projection.payload.resourceSpans[0].scopeSpans[0].spans;
+  const valueOf = (span, key) => span.attributes.find(attribute => attribute.key === key)?.value;
+  for (const span of spans) {
+    assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected span name ${span.name}`);
+    for (const attribute of span.attributes) {
+      assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(attribute.key), `unexpected attribute ${attribute.key}`);
+    }
+  }
+  const sessions = spans.filter(span => span.name === 'session');
+  const rootSession = sessions.find(span => valueOf(span, 'evagentic.relation')?.stringValue === 'view-root');
+  const delegatedSessions = sessions.filter(span => valueOf(span, 'evagentic.relation')?.stringValue === 'delegation-call-observed');
+  assert.equal(delegatedSessions.length, 2);
+  assert.ok(delegatedSessions.every(span => span.parentSpanId === undefined),
+    'ambiguous delegation parents must not invent parentSpanId');
+  assert.deepEqual(valueOf(rootSession, 'evagentic.open_waits'), { intValue: '1' },
+    'inverted or closed waits without valid end must not be counted as open waits');
+  assert.deepEqual(valueOf(rootSession, 'evagentic.waits_without_valid_interval'), { intValue: '2' });
+  assert.equal(spans.filter(span => span.name === 'wait').length, 0,
+    'wait without requestID must not be emitted with fabricated identity');
+  assert.equal(spans.filter(span => span.name === 'tool-attempt').length, 0,
+    'tool attempts without callID or messageID must not be emitted with fabricated identity');
+  assert.equal(spans.filter(span => span.name === 'model-step').length, 1,
+    'model-step without messageID must not be emitted with fabricated identity');
+  const executionSpan = spans.find(span => span.name === 'execution');
+  assert.deepEqual(valueOf(executionSpan, 'evagentic.orphaned_references'), { intValue: '6' });
+});
+
 test('la elegibilidad rechaza fuente desconocida, proveedor ajeno y mediciones no acreditadas', () => {
   assert.deepEqual(phoenixEligibility(phoenix, trace, execution), { ok: true });
   const foreignOnly = { ...trace, metrics: { steps: [step('ses_ROOTAAAA',

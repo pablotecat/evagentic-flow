@@ -379,7 +379,7 @@ export function phoenixEligibility(phoenix, trace, execution = null) {
   return synthetic > 0 ? { ok: true } : { ok: false, reason: 'execution-not-synthetic' };
 }
 
-export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
+export function projectPhoenixTrace({ execution, evidence, trace, toolAttempts, phoenix }) {
   if (typeof execution?.id !== 'string' || !execution.id) return { ok: false, reason: 'invalid-execution' };
   if (!ALLOWED_EXECUTION_STATUSES.has(execution.status) || !ALLOWED_DISPATCH_STATES.has(execution.dispatch)) {
     return { ok: false, reason: 'invalid-execution' };
@@ -439,17 +439,18 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
   let traceEndMs = -Infinity;
   const childSpans = [];
 
-  const attempts = Array.isArray(trace?.tools?.attempts) ? trace.tools.attempts : [];
+  const attempts = Array.isArray(toolAttempts) ? toolAttempts
+    : (Array.isArray(trace?.tools?.attempts) ? trace.tools.attempts : []);
   const waits = Array.isArray(trace?.timeline?.waits) ? trace.timeline.waits : [];
   const attemptOutcomeCounts = new Map();
   const attemptsWithoutValidInterval = new Map();
   const openWaits = new Map();
   const waitsWithoutObservedStart = new Map();
+  const waitsWithoutValidInterval = new Map();
 
   for (const attempt of attempts) {
     const sessionID = attempt?.sessionID;
-    if (typeof sessionID !== 'string' || !sessionID) continue;
-    if (!emittedSessionSpanIDs.has(sessionID)) {
+    if (typeof sessionID !== 'string' || !sessionID || !emittedSessionSpanIDs.has(sessionID)) {
       orphanedReferences++;
       continue;
     }
@@ -460,6 +461,11 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
     attemptOutcomeCounts.set(sessionID, counts);
     if (!validInterval(attempt.calledAt, attempt.endedAt)) {
       attemptsWithoutValidInterval.set(sessionID, (attemptsWithoutValidInterval.get(sessionID) ?? 0) + 1);
+      continue;
+    }
+    if (typeof attempt.messageID !== 'string' || !attempt.messageID
+      || typeof attempt.callID !== 'string' || !attempt.callID) {
+      orphanedReferences++;
       continue;
     }
     traceStartMs = Math.min(traceStartMs, attempt.calledAt);
@@ -475,7 +481,7 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
     childSpans.push({
       traceId: traceID,
       spanId: phoenixSpanID(execution.id, 'tool-attempt',
-        JSON.stringify([sessionID, attempt.messageID ?? null, attempt.callID ?? null, attempt.calledAt])),
+        JSON.stringify([sessionID, attempt.messageID, attempt.callID, attempt.calledAt])),
       parentSpanId: emittedSessionSpanIDs.get(sessionID),
       name: 'tool-attempt',
       kind: 1,
@@ -488,8 +494,7 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
 
   for (const wait of waits) {
     const sessionID = wait?.sessionID;
-    if (typeof sessionID !== 'string' || !sessionID) continue;
-    if (!emittedSessionSpanIDs.has(sessionID)) {
+    if (typeof sessionID !== 'string' || !sessionID || !emittedSessionSpanIDs.has(sessionID)) {
       orphanedReferences++;
       continue;
     }
@@ -499,8 +504,19 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
       waitsWithoutObservedStart.set(sessionID, (waitsWithoutObservedStart.get(sessionID) ?? 0) + 1);
       continue;
     }
-    if (!validInterval(wait.startedAt, wait.endedAt)) {
+    const endObserved = wait.endedAt !== null && wait.endedAt !== undefined;
+    const outcomeClosed = ALLOWED_WAIT_OUTCOMES.has(wait.outcome);
+    if (!endObserved && !outcomeClosed) {
       openWaits.set(sessionID, (openWaits.get(sessionID) ?? 0) + 1);
+      continue;
+    }
+    if (!validInterval(wait.startedAt, wait.endedAt)) {
+      waitsWithoutValidInterval.set(sessionID, (waitsWithoutValidInterval.get(sessionID) ?? 0) + 1);
+      continue;
+    }
+    if (typeof wait.requestID !== 'string' || !wait.requestID
+      || typeof wait.kind !== 'string' || !wait.kind) {
+      orphanedReferences++;
       continue;
     }
     traceStartMs = Math.min(traceStartMs, wait.startedAt);
@@ -517,7 +533,7 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
     childSpans.push({
       traceId: traceID,
       spanId: phoenixSpanID(execution.id, 'wait',
-        JSON.stringify([sessionID, wait.kind ?? null, wait.requestID ?? null, wait.startedAt])),
+        JSON.stringify([sessionID, wait.kind, wait.requestID, wait.startedAt])),
       parentSpanId: emittedSessionSpanIDs.get(sessionID),
       name: 'wait',
       kind: 1,
@@ -545,8 +561,8 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
     if (phase !== null && ALLOWED_PHASES.has(phase)) {
       attributes.push(stringAttribute('evagentic.phase', phase));
     }
-    const toolLabels = [...new Set((trace.tools?.attempts ?? [])
-      .filter(attempt => attempt.sessionID === node.sessionID && typeof attempt.toolName === 'string')
+    const toolLabels = [...new Set(attempts
+      .filter(attempt => attempt?.sessionID === node.sessionID && typeof attempt.toolName === 'string')
       .map(attempt => attempt.toolName))].filter(name => phoenix.labels.tools.has(name));
     if (toolLabels.length) attributes.push(arrayAttribute('evagentic.tools_observed', toolLabels));
     const skillLabels = [...new Set((trace.skills?.observed ?? [])
@@ -567,13 +583,24 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
     if (openWaitCount) attributes.push(intAttribute('evagentic.open_waits', openWaitCount));
     const missingWaitStarts = waitsWithoutObservedStart.get(node.sessionID) ?? 0;
     if (missingWaitStarts) attributes.push(intAttribute('evagentic.waits_without_observed_start', missingWaitStarts));
+    const invalidWaitIntervals = waitsWithoutValidInterval.get(node.sessionID) ?? 0;
+    if (invalidWaitIntervals) {
+      attributes.push(intAttribute('evagentic.waits_without_valid_interval', invalidWaitIntervals));
+    }
     let parentSpanId;
     if (relation === 'view-root') {
       parentSpanId = executionSpanID;
     } else if (relation === 'delegation-call-observed') {
-      const parentSessionID = node.delegations?.[0]?.parentSessionID;
-      if (emittedSessionSpanIDs.has(parentSessionID)) {
-        parentSpanId = emittedSessionSpanIDs.get(parentSessionID);
+      const delegationParents = [...new Set((node.delegations ?? [])
+        .map(entry => entry?.parentSessionID)
+        .filter(id => typeof id === 'string' && id.length > 0))];
+      const observedParents = [...new Set((node.observedParents ?? [])
+        .filter(id => typeof id === 'string' && id.length > 0))];
+      const consistentObserved = observedParents.length === 0
+        || (observedParents.length === 1 && observedParents[0] === delegationParents[0]);
+      if (delegationParents.length === 1 && consistentObserved
+        && emittedSessionSpanIDs.has(delegationParents[0])) {
+        parentSpanId = emittedSessionSpanIDs.get(delegationParents[0]);
       } else {
         orphanedReferences++;
       }
@@ -592,12 +619,16 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
   }
 
   let sessionModelSteps = 0;
-  steps.forEach((step, index) => {
+  for (const step of steps) {
     if (!emittedSessionSpanIDs.has(step?.sessionID)) {
       orphanedReferences++;
-      return;
+      continue;
     }
-    if (!validInterval(step.startedAt, step.endedAt)) return;
+    if (!validInterval(step.startedAt, step.endedAt)) continue;
+    if (typeof step.messageID !== 'string' || !step.messageID) {
+      orphanedReferences++;
+      continue;
+    }
     sessionModelSteps++;
     traceStartMs = Math.min(traceStartMs, step.startedAt);
     traceEndMs = Math.max(traceEndMs, step.endedAt);
@@ -647,7 +678,7 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
     }
     childSpans.push({
       traceId: traceID,
-      spanId: phoenixSpanID(execution.id, 'model-step', step.messageID ?? `#${index}`),
+      spanId: phoenixSpanID(execution.id, 'model-step', step.messageID),
       parentSpanId: emittedSessionSpanIDs.get(step.sessionID),
       name: 'model-step',
       kind: 1,
@@ -656,7 +687,7 @@ export function projectPhoenixTrace({ execution, evidence, trace, phoenix }) {
       status: { code: stepStatusCode(outcome) },
       attributes,
     });
-  });
+  }
 
   if (!validInterval(traceStartMs, traceEndMs)) {
     return { ok: false, reason: 'no-observed-runtime-intervals' };
