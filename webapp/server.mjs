@@ -733,7 +733,8 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       const sent = await sendPhoenixTrace(phoenixExporter, projection);
       if (!sent.ok) return json(response, 502, { error: 'export-unconfirmed', reason: sent.reason });
       return json(response, 200, { phoenix: { traceID: sent.traceID,
-        viewerURL: sent.viewerURL, exportedAt: new Date().toISOString() } });
+        viewerURL: sent.viewerURL, delivery: sent.delivery,
+        exportedAt: new Date().toISOString() } });
     }
     const phoenixState = url.pathname.match(/^\/api\/executions\/([^/]+)\/phoenix$/);
     if (phoenixState && request.method === 'GET') {

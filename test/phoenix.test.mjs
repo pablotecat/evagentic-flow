@@ -466,6 +466,47 @@ test('el envío OTLP Protobuf acredita en GraphQL Relay Connection con consisten
   assert.deepEqual(direct, { ok: true });
 });
 
+test('repetir el envío de una traza ya acreditada no vuelve a entregar OTLP', async t => {
+  const receiver = await startPhoenixReceiver(t, { find: true });
+  const receiverPhx = receiverPhoenix(receiver.baseURL);
+
+  const first = await sendPhoenixTrace(receiverPhx, projection(), { verifyTimeoutMs: 1000, verifyIntervalMs: 25 });
+  assert.equal(first.ok, true);
+  assert.equal(first.delivery, 'otlp');
+  assert.equal(receiver.requests.filter(item => item.url === '/v1/traces').length, 1);
+
+  const repeated = await sendPhoenixTrace(receiverPhx, projection());
+  assert.equal(repeated.ok, true);
+  assert.equal(repeated.delivery, 'already-verified');
+  assert.equal(repeated.traceID, first.traceID);
+  assert.equal(repeated.viewerURL, first.viewerURL);
+  assert.equal(receiver.requests.filter(item => item.url === '/v1/traces').length, 1,
+    'a repeated export of an accredited trace delivered the OTLP payload again');
+});
+
+test('reintentar sin traza visible reenvía la misma carga byte a byte y sin acreditación', async t => {
+  const receiver = await startPhoenixReceiver(t, { find: false });
+  const receiverPhx = receiverPhoenix(receiver.baseURL);
+  const options = { verifyTimeoutMs: 60, verifyIntervalMs: 20 };
+
+  const first = await sendPhoenixTrace(receiverPhx, projection(), options);
+  assert.equal(first.ok, false);
+  assert.equal(first.reason, 'trace-not-verified');
+  assert.equal(first.delivery, undefined);
+  const retry = await sendPhoenixTrace(receiverPhx, projection(), options);
+  assert.equal(retry.ok, false);
+  assert.equal(retry.reason, 'trace-not-verified');
+
+  const exports = receiver.requests.filter(item => item.url === '/v1/traces');
+  assert.equal(exports.length, 2);
+  assert.equal(exports[0].raw.equals(exports[1].raw), true,
+    'the retry re-delivered different bytes for the same capture');
+  assert.deepEqual(exports[0].decoded, exports[1].decoded);
+  assert.deepEqual(exports[1].decoded, projection().payload);
+  assert.equal(new Set(exports.map(item => item.decoded.resourceSpans[0].scopeSpans[0].spans[0].traceId)).size, 1,
+    'the retry produced a second trace identity for the same execution');
+});
+
 test('un 2xx OTLP sin acreditación tras espera acotada o en otro proyecto no ofrece enlace', async t => {
   const receiver = await startPhoenixReceiver(t, { find: false });
   const receiverPhx = receiverPhoenix(receiver.baseURL);
@@ -568,7 +609,7 @@ test('el envío no sigue redirecciones del receptor local', async t => {
   const result = await sendPhoenixTrace(receiverPhoenix(receiver.baseURL), projection());
   assert.equal(result.reason, 'phoenix-unreachable');
   assert.equal(redirected, 0);
-  assert.equal(receiver.requests.length, 1);
+  assert.equal(receiver.requests.length, 2);
 });
 
 test('los endpoints de phoenix rechazan exportar o acreditar cuando el índice está en review-required', async t => {

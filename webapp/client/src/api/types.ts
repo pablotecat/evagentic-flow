@@ -179,7 +179,12 @@ export type PhoenixState = {
 };
 
 export type PhoenixExported = {
-  phoenix: { traceID: string; viewerURL: string; exportedAt: string };
+  phoenix: {
+    traceID: string;
+    viewerURL: string;
+    delivery?: 'otlp' | 'already-verified';
+    exportedAt: string;
+  };
 };
 
 export type ApiFailure = { status: number; body: Record<string, unknown> | null };

@@ -1842,9 +1842,15 @@ test('la exportación manual a Phoenix aísla la proyección y no altera la evid
   assert.equal(deniedState.body.query, 'trace-not-verified');
   assert.equal(deniedState.body.trace, null);
 
+  const retried = await appFetch(app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
+  assert.equal(retried.status, 502);
+  assert.equal(retried.body.error, 'export-unconfirmed');
+  assert.equal(retried.body.reason, 'trace-not-verified');
+
   receiver.state.find = true;
   const sent = await appFetch(app, `/api/executions/${executionId}/phoenix/export`, { method: 'POST' });
   assert.equal(sent.status, 200);
+  assert.equal(sent.body.phoenix.delivery, 'already-verified');
   const traceID = sent.body.phoenix.traceID;
   assert.match(traceID, /^[0-9a-f]{32}$/);
   assert.equal(sent.body.phoenix.viewerURL, `${receiver.baseURL}/redirects/traces/${traceID}`);
@@ -1855,7 +1861,9 @@ test('la exportación manual a Phoenix aísla la proyección y no altera la evid
 
   const exports = receiver.requests.filter(request => request.url === '/v1/traces');
   assert.equal(exports.length, 2);
-  assert.equal(exports.at(-1).contentType, 'application/x-protobuf');
+  assert.equal(exports[0].contentType, 'application/x-protobuf');
+  assert.ok(exports[0].raw.equals(exports[1].raw),
+    'the retry re-delivered different bytes for the same capture');
   const payload = exports.at(-1).decoded;
   const spans = payload.resourceSpans[0].scopeSpans[0].spans;
   assert.ok(spans.length >= 3);

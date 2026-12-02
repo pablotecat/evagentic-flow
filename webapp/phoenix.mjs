@@ -325,7 +325,14 @@ export async function verifyPhoenixTrace(phoenix, traceID) {
   return accredited ? { ok: true } : { ok: false, reason: 'trace-not-verified' };
 }
 
+export const PHOENIX_DELIVERY_MODES = ['otlp', 'already-verified'];
+
 export async function sendPhoenixTrace(phoenix, projection, options = {}) {
+  const accredited = await verifyPhoenixTrace(phoenix, projection.traceID);
+  if (accredited.ok) {
+    return { ok: true, traceID: projection.traceID,
+      viewerURL: phoenixViewerURL(phoenix, projection.traceID), delivery: 'already-verified' };
+  }
   const body = encodeOtlpTraceRequest(projection.payload);
   if (body.byteLength > MAX_PAYLOAD_BYTES) return { ok: false, reason: 'export-too-large' };
   const response = await postLoopback(phoenix, '/v1/traces', 'application/x-protobuf', body);
@@ -338,7 +345,8 @@ export async function sendPhoenixTrace(phoenix, projection, options = {}) {
   for (;;) {
     const verified = await verifyPhoenixTrace(phoenix, projection.traceID);
     if (verified.ok) {
-      return { ok: true, traceID: projection.traceID, viewerURL: phoenixViewerURL(phoenix, projection.traceID) };
+      return { ok: true, traceID: projection.traceID,
+        viewerURL: phoenixViewerURL(phoenix, projection.traceID), delivery: 'otlp' };
     }
     if (verified.reason !== 'trace-not-verified') return verified;
     const remaining = deadline - Date.now();
