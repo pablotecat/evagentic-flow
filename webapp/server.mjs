@@ -8,6 +8,8 @@ import { createEngine } from './engine.mjs';
 import { commandMetadata, createStore, isTerminal } from './store.mjs';
 import { latestLifecycle, readRows, readSession, readTrace, readDeliverables } from './evidence.mjs';
 import { createEvaluationReader } from './evaluation.mjs';
+import { createPhoenix, phoenixTraceID, phoenixEligibility, projectPhoenixTrace,
+  sendPhoenixTrace, verifyPhoenixTrace, phoenixViewerURL } from './phoenix.mjs';
 
 const TERMINAL_PHASES = ['succeeded', 'failed', 'interrupted'];
 const CONFIG_KEYS = ['version', 'opencodeURL', 'opencodePassword', 'projectDirectory', 'captureDirectory', 'dataDirectory'];
@@ -46,10 +48,11 @@ export async function loadAppConfig(filename) {
   return { ...config, projectKey: await realpath(config.projectDirectory) };
 }
 
-export async function startApp({ configPath, port: requestedPort, evaluationFixtures }) {
+export async function startApp({ configPath, port: requestedPort, evaluationFixtures, phoenix }) {
   const config = await loadAppConfig(configPath);
   const engine = createEngine({ baseURL: config.opencodeURL, password: config.opencodePassword });
   const evaluation = createEvaluationReader(evaluationFixtures);
+  const phoenixExporter = createPhoenix(phoenix);
   const store = createStore(config.dataDirectory);
   await store.load();
   const locks = new Map();
@@ -705,6 +708,46 @@ export async function startApp({ configPath, port: requestedPort, evaluationFixt
       const sessions = await stopWave(execution);
       await reconcile(execution);
       return json(response, 200, { stop: { requested: true, requestedAt, sessions } });
+    }
+    const phoenixExport = url.pathname.match(/^\/api\/executions\/([^/]+)\/phoenix\/export$/);
+    if (phoenixExport && request.method === 'POST') {
+      const execution = store.byId(phoenixExport[1]);
+      if (!execution) return json(response, 404, { error: 'unknown-execution' });
+      if (!phoenixExporter) return json(response, 403, { error: 'phoenix-not-enabled' });
+      if (!isTerminal(execution) || execution.finishedAt === null) {
+        return json(response, 409, { error: 'execution-not-closed' });
+      }
+      if (!execution.sessionID) return json(response, 503, { error: 'evidence-unavailable' });
+      const evidence = await readSession(config.captureDirectory, execution.sessionID);
+      if (!evidence.ok || evidence.recorderFailed) {
+        return json(response, 503, { error: 'evidence-unavailable' });
+      }
+      const trace = await readTrace(config.captureDirectory, execution.sessionID, null);
+      if (!trace.ok) return json(response, 503, { error: 'evidence-unavailable' });
+      if (!phoenixEligibility(phoenixExporter, trace).ok) {
+        return json(response, 422, { error: 'execution-not-synthetic' });
+      }
+      const projection = projectPhoenixTrace({ execution, evidence, trace, phoenix: phoenixExporter });
+      if (!projection.ok) return json(response, 503, { error: 'evidence-unavailable' });
+      const sent = await sendPhoenixTrace(phoenixExporter, projection);
+      if (!sent.ok) return json(response, 502, { error: 'export-unconfirmed', reason: sent.reason });
+      return json(response, 200, { phoenix: { traceID: sent.traceID,
+        viewerURL: sent.viewerURL, exportedAt: new Date().toISOString() } });
+    }
+    const phoenixState = url.pathname.match(/^\/api\/executions\/([^/]+)\/phoenix$/);
+    if (phoenixState && request.method === 'GET') {
+      const execution = store.byId(phoenixState[1]);
+      if (!execution) return json(response, 404, { error: 'unknown-execution' });
+      if (!phoenixExporter) return json(response, 403, { error: 'phoenix-not-enabled' });
+      if (!isTerminal(execution) || execution.finishedAt === null) {
+        return json(response, 200, { enabled: true, closed: false, trace: null });
+      }
+      const traceID = phoenixTraceID(execution.id);
+      const query = await verifyPhoenixTrace(phoenixExporter, traceID);
+      return json(response, 200, query.ok
+        ? { enabled: true, closed: true, query: 'verified',
+          trace: { traceID, viewerURL: phoenixViewerURL(phoenixExporter, traceID) } }
+        : { enabled: true, closed: true, query: query.reason, trace: null });
     }
     return json(response, 404, { error: 'not-found' });
   }

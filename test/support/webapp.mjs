@@ -14,7 +14,7 @@ export async function launchWebapp(t, instance, options = {}) {
     ...options.appConfig,
   }, null, 2));
   const app = await startApp({ configPath, port: options.appPort,
-    evaluationFixtures: options.evaluationFixtures });
+    evaluationFixtures: options.evaluationFixtures, phoenix: options.phoenix });
   t.after(() => app.close());
   return { app, configPath };
 }

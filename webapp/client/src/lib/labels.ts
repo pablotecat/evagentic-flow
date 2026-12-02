@@ -42,6 +42,19 @@ export const STOP_REQUEST_LABELS: Record<string, string> = {
   'already-interrupted': 'interrumpida antes de esta solicitud',
 };
 
+export const PHOENIX_ERRORS: Record<string, string> = {
+  'execution-not-closed': 'El envío a Phoenix exige un cierre técnico acreditado de la ejecución.',
+  'execution-not-synthetic': 'Sólo se exportan ejecuciones sintéticas acreditadas de una instancia aislada.',
+  'evidence-unavailable': 'La evidencia de esta ejecución no está legible en la captura; no se envió nada.',
+  'export-unconfirmed': 'El envío a Phoenix no quedó acreditado; la evidencia sigue disponible aquí.',
+  'phoenix-unreachable': 'Phoenix local no está accesible; la evidencia sigue disponible aquí.',
+  'phoenix-rejected': 'Phoenix local rechazó el envío; la evidencia sigue disponible aquí.',
+  'trace-not-verified': 'Phoenix no acreditó la existencia de esta traza concreta; no se ofrece el enlace.',
+  'invalid-verification-response': 'La acreditación de la traza en Phoenix no se pudo interpretar; no se ofrece el enlace.',
+  'export-too-large': 'La proyección de la traza supera el límite del envío; no se envió nada.',
+  unknown: 'El envío a Phoenix no se completó; la evidencia sigue disponible aquí.',
+};
+
 export const DECISION_LABELS: Record<string, string> = {
   once: 'Permitir una vez',
   always: 'Permitir siempre',

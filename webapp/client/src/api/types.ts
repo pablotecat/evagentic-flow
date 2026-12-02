@@ -169,6 +169,19 @@ export type ExecutionDetail = {
   interactions?: Interactions;
 };
 
+export type PhoenixTraceRef = { traceID: string; viewerURL: string };
+
+export type PhoenixState = {
+  enabled: true;
+  closed: boolean;
+  query?: string;
+  trace: PhoenixTraceRef | null;
+};
+
+export type PhoenixExported = {
+  phoenix: { traceID: string; viewerURL: string; exportedAt: string };
+};
+
 export type ApiFailure = { status: number; body: Record<string, unknown> | null };
 
 export type EvidenceRef = { captureID: string; arrival: number; eventID: string | null; type?: string };

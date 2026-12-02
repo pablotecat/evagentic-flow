@@ -96,6 +96,7 @@ async function openUi(t, overrides = {}) {
   const posts = [];
   const stopCalls = [];
   const replyCalls = [];
+  const phoenixExports = [];
   const calls = { options: 0 };
   const negotiate = {
     health: () => jsonResponse(healthy),
@@ -107,6 +108,7 @@ async function openUi(t, overrides = {}) {
     interaction: () => jsonResponse({ interaction: { kind: 'form', sessionID: 'ses_root_exec', requestID: 'form-synthetic', phase: 'replied' } }),
     rubrics: () => jsonResponse({ source: 'none', state: 'ready', rubrics: [] }),
     evaluations: id => jsonResponse({ executionID: id, source: 'none', state: 'ready', evaluations: [] }),
+    phoenix: () => jsonResponse({ error: 'phoenix-not-enabled' }, 403),
     ...overrides,
   };
   await page.route('**/api/**', async route => {
@@ -158,6 +160,17 @@ async function openUi(t, overrides = {}) {
         ? respond(negotiate.deliverables(deliverablesId, url))
         : route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not-mocked"}' });
     }
+    const phoenixRoute = url.pathname.match(/^\/api\/executions\/([^/]+)\/phoenix$/);
+    if (phoenixRoute && request.method() === 'GET') {
+      return respond(negotiate.phoenix(decodeURIComponent(phoenixRoute[1])));
+    }
+    const phoenixExportRoute = url.pathname.match(/^\/api\/executions\/([^/]+)\/phoenix\/export$/);
+    if (phoenixExportRoute && request.method() === 'POST') {
+      phoenixExports.push({ id: decodeURIComponent(phoenixExportRoute[1]) });
+      return negotiate.phoenixExport
+        ? respond(negotiate.phoenixExport(decodeURIComponent(phoenixExportRoute[1])))
+        : route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not-mocked"}' });
+    }
     const match = url.pathname.match(/^\/api\/executions\/([^/]+)$/);
     if (match && request.method() === 'GET') return respond(negotiate.detail(decodeURIComponent(match[1])));
     if (url.pathname === '/api/executions' && request.method() === 'POST') {
@@ -167,7 +180,7 @@ async function openUi(t, overrides = {}) {
     return route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not-mocked"}' });
   });
   await page.goto(`${app.url}/#/`);
-  return { app, page, negotiate, posts, calls, stopCalls, replyCalls };
+  return { app, page, negotiate, posts, calls, stopCalls, replyCalls, phoenixExports };
 }
 
 test('UI: barra lateral, navegación e histórico, y cajón adaptable en pantallas estrechas', { timeout: 120000 }, async t => {
@@ -3695,4 +3708,58 @@ test('UI: regresiones #50 en puntuaciones sin escala, rúbrica ambigua/duplicada
   assert.ok((await detailPane.innerText()).includes('Borrador: no es una versión aprobada'));
   assert.ok((await detailPane.locator('pre').innerText()).includes('Contenido copia dos.'));
   assert.equal(pageErrors.length, 0);
+});
+
+test('UI: envío manual a Phoenix y enlace a la traza acreditada', { timeout: 120000 }, async t => {
+  const traceID = 'c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5';
+  const viewerURL = `http://127.0.0.1:6006/traces?traceid=${traceID}`;
+  const phoenix = { trace: null, fail: false };
+  const { app, page, phoenixExports } = await openUi(t, {
+    list: () => jsonResponse({ executions: [execution('11111111-1111-1111-1111-111111111111')] }),
+    phoenix: () => (phoenix.trace
+      ? jsonResponse({ enabled: true, closed: true, query: 'verified', trace: phoenix.trace })
+      : jsonResponse({ enabled: true, closed: true, query: 'not-found', trace: null })),
+    phoenixExport: () => {
+      if (phoenix.fail) {
+        return jsonResponse({ error: 'export-unconfirmed', reason: 'phoenix-unreachable' }, 502);
+      }
+      phoenix.trace = { traceID, viewerURL };
+      return jsonResponse({ phoenix: { traceID, viewerURL, exportedAt: new Date().toISOString() } });
+    },
+  });
+  await page.goto(`${app.url}/#/executions/11111111-1111-1111-1111-111111111111/conversation`);
+  await page.getByRole('heading', { name: 'Ejecución 11111111' }).waitFor();
+  const send = page.getByRole('button', { name: 'Enviar a Phoenix' });
+  await send.waitFor();
+  assert.equal(await page.locator('[data-phoenix-panel]').count(), 1);
+  assert.equal(await page.getByRole('link', { name: 'Ver en Phoenix' }).count(), 0);
+
+  phoenix.fail = true;
+  await send.click();
+  await page.locator('[data-phoenix-error="phoenix-unreachable"]').waitFor();
+  assert.ok((await page.locator('[data-phoenix-error]').innerText())
+    .includes('Phoenix local no está accesible'));
+  assert.equal(await page.getByRole('link', { name: 'Ver en Phoenix' }).count(), 0);
+  await page.getByRole('tabpanel').waitFor();
+  assert.ok((await page.getByRole('tabpanel').innerText()).includes('Encargo sintético de la interfaz.'));
+
+  phoenix.fail = false;
+  await send.click();
+  const link = page.getByRole('link', { name: 'Ver en Phoenix' });
+  await link.waitFor();
+  assert.equal(await link.getAttribute('target'), '_blank');
+  assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(await link.getAttribute('href'), viewerURL);
+  assert.equal(phoenixExports.length, 2);
+  assert.equal(new Set(phoenixExports.map(entry => entry.id)).size, 1);
+});
+
+test('UI: el panel de Phoenix no aparece con la exportación apagada', { timeout: 120000 }, async t => {
+  const { app, page } = await openUi(t);
+  await page.goto(`${app.url}/#/executions/11111111-1111-1111-1111-111111111111/conversation`);
+  await page.getByRole('heading', { name: 'Ejecución 11111111' }).waitFor();
+  await page.getByRole('tabpanel').waitFor();
+  assert.equal(await page.locator('[data-phoenix-panel]').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Enviar a Phoenix' }).count(), 0);
+  assert.equal(await page.getByRole('link', { name: 'Ver en Phoenix' }).count(), 0);
 });
