@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,14 +15,21 @@ const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
 let installed;
 let simulationHome;
 
-async function packagePlugin() {
+export async function packagePlugin(source = repository) {
   const root = await mkdtemp(join(temporary, 'recorder-package-'));
   const npm = process.env.npm_execpath ?? join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
   const packed = JSON.parse(execFileSync(process.execPath,
-    [npm, 'pack', '--json', '--pack-destination', root], { cwd: repository, encoding: 'utf8' }));
+    [npm, 'pack', '--json', '--pack-destination', root], { cwd: source, encoding: 'utf8' }));
   execFileSync(process.execPath, [npm, 'install', '--offline', '--ignore-scripts', '--omit=dev',
     '--no-audit', '--no-fund', '--prefix', root, join(root, packed[0].filename)], { encoding: 'utf8' });
-  return { directory: join(root, 'node_modules/@evagentic/recorder'), manifest: packed[0] };
+  const directory = join(root, 'node_modules/@evagentic/recorder');
+  try {
+    await access(join(directory, 'dist/index.js'));
+  } catch (error) {
+    throw new Error(`the recorder package installed from ${packed[0].filename} has no dist/index.js, `
+      + `build it with npm run build in ${source} before the harness starts OpenCode`, { cause: error });
+  }
+  return { directory, manifest: packed[0] };
 }
 
 export async function eventually(check, message, timeout = 20000) {

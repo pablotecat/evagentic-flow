@@ -1,10 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { eventually, fixture, records } from './support/instance.mjs';
+import { eventually, fixture, packagePlugin, records } from './support/instance.mjs';
+
+test('un paquete del registrador sin compilar interrumpe el arnés antes de arrancar OpenCode', async () => {
+  const parent = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
+    ? join(process.env.LOCALAPPDATA, 'Temp/opencode') : '/tmp');
+  const unbuilt = await mkdtemp(join(parent, 'recorder-unbuilt-'));
+  await writeFile(join(unbuilt, 'package.json'), JSON.stringify({ name: '@evagentic/recorder',
+    version: '0.0.0-synthetic-unbuilt', private: true, files: ['dist'],
+    scripts: { prepack: 'node unbuilt-build.mjs' } }));
+  await writeFile(join(unbuilt, 'unbuilt-build.mjs'), ["import { mkdir, writeFile } from 'node:fs/promises';",
+    "await mkdir('dist', { recursive: true });", "await writeFile('dist/index.js', 'export default null;');", ''].join('\n'));
+  await writeFile(join(unbuilt, '.npmrc'), 'ignore-scripts=true\n');
+  await assert.rejects(packagePlugin(unbuilt), /dist\/index\.js[\s\S]*npm run build/);
+  const built = await mkdtemp(join(parent, 'recorder-built-'));
+  await writeFile(join(built, 'package.json'), JSON.stringify({ name: '@evagentic/recorder',
+    version: '0.0.0-synthetic-built', private: true, files: ['dist'] }));
+  await mkdir(join(built, 'dist'));
+  await writeFile(join(built, 'dist/index.js'), 'export default null;\n');
+  const packaged = await packagePlugin(built);
+  assert.equal(packaged.manifest.name, '@evagentic/recorder');
+  await access(join(packaged.directory, 'dist/index.js'));
+});
 
 test('preparación comprueba OpenCode V2 y persiste un contrato inspeccionable', { timeout: 90000 }, async t => {
   const instance = await fixture(t);
