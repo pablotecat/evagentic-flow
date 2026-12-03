@@ -72,14 +72,16 @@ sustituye las decisiones del
   forma independiente (incluido el papel de pasos fallidos), rótulos de estimación de OpenCode y
   tokens normalizados, exclusión de columnas dinámicas ajenas al agregado v1 y no mezcla de
   acumulados de sesión ni compactación.
-- El seguimiento [#59](https://github.com/pablotecat/evagentic-flow/issues/59) añade a ambas
-  fronteras la presentación y el contrato del coste agregado: una suma decimal sintética
-  (0,05 + 0,01 USD) que la API devuelve sin redondear y la UI muestra sin el ruido binario, un
-  coste positivo menor que 0,0000005 USD que no se presenta como cero, el cero informado
-  distinto de la ausencia, y las categorías `null` de `metrics.models[].tokens` (contrato
-  tipado) sin ceros fabricados. Las mismas pruebas verifican que la inclusión de pasos, los
-  denominadores independientes de tokens y coste, y los valores y referencias de la evidencia
-  original no cambian.
+- El seguimiento [#59](https://github.com/pablotecat/evagentic-flow/issues/59) añade pruebas en
+  ambas fronteras sobre la presentación y el contrato del coste agregado: en el backend
+  (`test/webapp.test.mjs`), la suma decimal sintética (0,05 + 0,01 USD) devuelta sin redondear,
+  un coste positivo menor que 0,0000005 USD, el cero informado distinto de la ausencia
+  (`tokens.value` y `costUSD.value` en `null`) y la conservación de la inclusión de pasos, los
+  denominadores independientes y los valores y referencias de la evidencia original; en la
+  frontera UI (`test/browser-ui.test.mjs`), la presentación compartida sin ruido binario
+  (`0.06 USD`), positivos pequeños (`< 5e-7` y extremos representables hasta `Number.MIN_VALUE`)
+  sin redondear a cero, el cero informado distinto de la ausencia, y las categorías `null` de
+  `metrics.models[].tokens` (contrato tipado) sin ceros fabricados.
 - El proveedor HTTP sintético (`postman/mocks/synthetic-model/default.js`) admite el segundo
   identificador de modelo (eco del modelo solicitado en la respuesta) y una rama de delegación
   con uso informado por hijo, marcador `SYNTHETIC_USAGE_TREE`; `test/support/instance.mjs` expone

@@ -152,7 +152,7 @@ la captura no permite medirla.
 - Despacho sin medición, modelos de despacho contradictorios o identidad incompleta:
   modelo/consumo desconocidos (grupo «desconocido»), nunca cero informado.
 - Despachos, reintentos y resultados adicionales de un paso: no añaden consumo ni filas
-  al agregado; sólo el primer resultado del paso suma.
+  al agregado; sólo el resultado único observado del paso suma.
 - Acumulado de sesión y compactación: mediciones adicionales, nunca parte del agregado
   por modelo ni de la proyección; un snapshot puede contener uso auxiliar no atribuible.
 - Ámbito de consulta: la pestaña de herramientas cuenta por sesión seleccionada

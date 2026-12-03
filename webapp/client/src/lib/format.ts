@@ -18,11 +18,10 @@ export function formatCostUSD(value: number | null | undefined): string {
   if (!Number.isFinite(value)) return `${value} USD`;
   const rounded = Number(value.toPrecision(COST_SIGNIFICANT_DIGITS));
   let text = rounded.toFixed(COST_MAX_DECIMALS);
-  if (rounded !== 0 && Number(text) === 0) {
-    const magnitude = Math.floor(Math.log10(Math.abs(rounded)));
-    text = rounded.toFixed(Math.min(100, Math.max(1, 1 - magnitude)));
-  }
-  const trimmed = text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text;
+  if (rounded !== 0 && Number(text) === 0) text = String(rounded);
+  const trimmed = text.includes('.') && !/[eE]/.test(text)
+    ? text.replace(/0+$/, '').replace(/\.$/, '')
+    : text;
   return `${trimmed} USD`;
 }
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { formatCostUSD } from '../webapp/client/src/lib/format.ts';
 import { startApp } from '../webapp/server.mjs';
 
 const dist = join(dirname(fileURLToPath(import.meta.url)), '..', 'webapp', 'dist');
@@ -2380,12 +2381,27 @@ const missingTokensMetric = () => ({ ...metric(null, null, 'model-step'),
   basis: 'runtime-normalized-unverified', providerReported: null });
 const missingCostMetric = () => ({ ...metric(null, null, 'model-step'), basis: 'runtime-estimate-not-invoice' });
 
+test('formatCostUSD: preserva positivos extremos representables y exponentes sin redondear a cero', () => {
+  assert.equal(formatCostUSD(0.05 + 0.01), '0.06 USD');
+  assert.equal(formatCostUSD(4e-7), '0.0000004 USD');
+  assert.equal(formatCostUSD(0), '0 USD');
+  assert.equal(formatCostUSD(-0), '0 USD');
+  assert.equal(formatCostUSD(null), 'desconocido');
+  assert.equal(formatCostUSD(undefined), 'desconocido');
+  assert.equal(formatCostUSD(1e-120), '1e-120 USD');
+  assert.equal(formatCostUSD(1.5e-120), '1.5e-120 USD');
+  assert.equal(formatCostUSD(Number.MIN_VALUE), `${Number.MIN_VALUE} USD`);
+  assert.notEqual(formatCostUSD(Number.MIN_VALUE), '0 USD');
+  assert.equal(formatCostUSD(1.5e21), '1.5e+21 USD');
+});
+
 test('UI: el coste compartido omite el ruido binario, no redondea a cero positivos pequeños y separa cero de ausencia',
   { timeout: 120000 }, async t => {
     const traced = 'eeeeffff-4e4e-4e4e-84e4-4e4e4e4e4e4e';
     const alpha = { providerID: 'synthetic', id: 'alpha' };
     const zero = { providerID: 'synthetic', id: 'zero' };
     const micro = { providerID: 'synthetic', id: 'micro' };
+    const extreme = { providerID: 'synthetic', id: 'extreme' };
     const absent = { providerID: 'synthetic', id: 'absent' };
     const partial = { providerID: 'synthetic', id: 'partial' };
     const partialTokens = { input: 9, output: 4, reasoning: null, cache: { read: null, write: null } };
@@ -2401,6 +2417,8 @@ test('UI: el coste compartido omite el ruido binario, no redondea a cero positiv
       usageStep(4, absent, { tokens: missingTokensMetric(), costUSD: missingCostMetric(), outcome: 'not-observed',
         state: null, finish: null, startedAt: null, endedAt: null, elapsedMs: null }),
       usageStep(5, partial, { tokens: usageStepMetric(partialTokens, 'tokens'), costUSD: missingCostMetric() }),
+      usageStep(6, extreme, { tokens: usageStepMetric(usageTokens(2, 1), 'tokens'),
+        costUSD: usageStepMetric(Number.MIN_VALUE, 'cost') }),
     ];
     const groups = [
       { model: absent, steps: [usageModelStep(4, 'not-observed', false, false)],
@@ -2410,6 +2428,10 @@ test('UI: el coste compartido omite el ruido binario, no redondea a cero positiv
       { model: alpha, steps: [usageModelStep(0, 'ended', true, true), usageModelStep(1, 'ended', true, true)],
         tokens: { value: usageTokens(15, 3), contributingSteps: 2, unknownSteps: 0 },
         costUSD: { value: 0.05 + 0.01, contributingSteps: 2, unknownSteps: 0 },
+        ambiguousSteps: 0, failedWithConsumption: 0 },
+      { model: extreme, steps: [usageModelStep(6, 'ended', true, true)],
+        tokens: { value: usageTokens(2, 1), contributingSteps: 1, unknownSteps: 0 },
+        costUSD: { value: Number.MIN_VALUE, contributingSteps: 1, unknownSteps: 0 },
         ambiguousSteps: 0, failedWithConsumption: 0 },
       { model: micro, steps: [usageModelStep(2, 'ended', true, true)],
         tokens: { value: usageTokens(4, 1), contributingSteps: 1, unknownSteps: 0 },
@@ -2437,9 +2459,9 @@ test('UI: el coste compartido omite el ruido binario, no redondea a cero positiv
     await page.locator('table[data-metrics-models]').waitFor();
 
     const rows = page.locator('[data-model-usage-row]');
-    assert.equal(await rows.count(), 5, 'the shared cost format must not change model grouping');
+    assert.equal(await rows.count(), 6, 'the shared cost format must not change model grouping');
     assert.deepEqual(await rows.locator('[data-model-usage-label]').allInnerTexts(),
-      ['synthetic/absent', 'synthetic/alpha', 'synthetic/micro', 'synthetic/partial', 'synthetic/zero']);
+      ['synthetic/absent', 'synthetic/alpha', 'synthetic/extreme', 'synthetic/micro', 'synthetic/partial', 'synthetic/zero']);
 
     const alphaRow = rows.nth(1);
     assert.equal(await alphaRow.locator('[data-usage-token="input"]').innerText(), '15');
@@ -2450,13 +2472,18 @@ test('UI: el coste compartido omite el ruido binario, no redondea a cero positiv
       .includes('2 pasos · tokens: 2 con dato, 0 sin dato · coste: 2 con dato, 0 sin dato'),
       'token and cost denominators must stay independent from the shared format');
 
-    const microRow = rows.nth(2);
+    const extremeRow = rows.nth(2);
+    assert.equal(await extremeRow.locator('[data-model-usage-cost]').innerText(), `${Number.MIN_VALUE} USD`,
+      'an extreme representable positive cost must never render as zero');
+    assert.notEqual(await extremeRow.locator('[data-model-usage-cost]').innerText(), '0 USD');
+
+    const microRow = rows.nth(3);
     assert.equal(await microRow.locator('[data-model-usage-cost]').innerText(), '0.0000004 USD',
       'a positive cost below 5e-7 must not render as zero nor as exponential noise');
     assert.notEqual(await microRow.locator('[data-model-usage-cost]').innerText(), '0 USD');
     assert.notEqual(await microRow.locator('[data-model-usage-cost]').innerText(), 'desconocido');
 
-    const partialRow = rows.nth(3);
+    const partialRow = rows.nth(4);
     assert.equal(await partialRow.locator('[data-usage-token="input"]').innerText(), '9');
     assert.equal(await partialRow.locator('[data-usage-token="output"]').innerText(), '4');
     for (const column of ['reasoning', 'cache.read', 'cache.write']) {
@@ -2465,7 +2492,7 @@ test('UI: el coste compartido omite el ruido binario, no redondea a cero positiv
     }
     assert.equal(await partialRow.locator('[data-model-usage-cost]').innerText(), 'desconocido');
 
-    const zeroRow = rows.nth(4);
+    const zeroRow = rows.nth(5);
     assert.equal(await zeroRow.locator('[data-model-usage-cost]').innerText(), '0 USD');
     assert.ok(!(await zeroRow.locator('[data-model-usage-cost]').innerText()).includes('desconocido'),
       'a reported zero cost must not render as unknown');
@@ -2479,11 +2506,12 @@ test('UI: el coste compartido omite el ruido binario, no redondea a cero positiv
       'a missing cost must not render as a reported zero');
 
     const stepRows = page.locator('[data-metric-step-row]');
-    assert.equal(await stepRows.count(), 6, 'the shared cost format must not change step inclusion');
+    assert.equal(await stepRows.count(), 7, 'the shared cost format must not change step inclusion');
     assert.equal(await stepRows.nth(0).locator('[data-metric-cost]').innerText(), '0.05 USD',
       'the original evidence value of the step must stay visible');
     assert.equal(await stepRows.nth(1).locator('[data-metric-cost]').innerText(), '0.01 USD');
     assert.equal(await stepRows.nth(2).locator('[data-metric-cost]').innerText(), '0.0000004 USD');
+    assert.equal(await stepRows.nth(6).locator('[data-metric-cost]').innerText(), `${Number.MIN_VALUE} USD`);
     for (const column of ['reasoning', 'cache.read', 'cache.write']) {
       assert.equal(await stepRows.nth(5).locator(`[data-token-column="${column}"]`).innerText(), 'desconocido');
     }
