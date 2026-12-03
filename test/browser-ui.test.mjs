@@ -4215,6 +4215,85 @@ test('UI: el aviso y reintento de Phoenix se mantienen mientras el GET no acredi
   assert.equal(phoenixExports.length, 1);
 });
 
+test('UI: un GET anterior en vuelo no borra el aviso más reciente al reintentar Phoenix', { timeout: 120000 }, async t => {
+  const execId = '11111111-1111-1111-1111-111111111111';
+  const traceID = 'd7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7';
+  const viewerURL = `http://127.0.0.1:6006/redirects/traces/${traceID}`;
+  let getCount = 0;
+  let postCount = 0;
+  let signalGet2Started;
+  const get2Started = new Promise(resolve => { signalGet2Started = resolve; });
+  let releaseGet2;
+  const get2Gate = new Promise(resolve => { releaseGet2 = resolve; });
+  let signalPost2Started;
+  const post2Started = new Promise(resolve => { signalPost2Started = resolve; });
+  let releasePost2;
+  const post2Gate = new Promise(resolve => { releasePost2 = resolve; });
+  const { app, page, phoenixExports } = await openUi(t, {
+    list: () => jsonResponse({ executions: [execution(execId)] }),
+    phoenix: async () => {
+      getCount += 1;
+      if (getCount === 2) {
+        signalGet2Started();
+        await get2Gate;
+        return jsonResponse({ enabled: true, closed: true, query: 'verified', trace: { traceID, viewerURL } });
+      }
+      return jsonResponse({ enabled: true, closed: true, query: 'trace-not-verified', trace: null });
+    },
+    phoenixExport: async () => {
+      postCount += 1;
+      if (postCount === 1) {
+        return jsonResponse({ error: 'export-unconfirmed', reason: 'phoenix-unreachable' }, 502);
+      }
+      signalPost2Started();
+      await post2Gate;
+      return jsonResponse({ error: 'export-unconfirmed', reason: 'phoenix-rejected' }, 502);
+    },
+  });
+  const waitPhoenixGet = () => page.waitForResponse(response =>
+    response.request().method() === 'GET'
+    && new URL(response.url()).pathname === `/api/executions/${execId}/phoenix`
+    && response.status() === 200);
+  try {
+    await page.goto(`${app.url}/#/executions/${execId}/conversation`);
+    await page.getByRole('heading', { name: 'Ejecución 11111111' }).waitFor();
+    const send = page.getByRole('button', { name: 'Enviar a Phoenix' });
+    await send.waitFor();
+
+    await send.click();
+    await page.locator('[data-phoenix-error="phoenix-unreachable"]').waitFor();
+    await get2Started;
+    assert.equal(await send.isDisabled(), false);
+
+    await send.click();
+    await post2Started;
+    await page.getByRole('button', { name: 'Enviando…' }).waitFor();
+
+    const staleGetResponse = waitPhoenixGet();
+    releaseGet2();
+    await (await staleGetResponse).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.getByRole('link', { name: 'Ver en Phoenix' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Enviando…' }).count(), 1);
+
+    const freshGetResponse = waitPhoenixGet();
+    releasePost2();
+    await page.locator('[data-phoenix-error="phoenix-rejected"]').waitFor();
+    await (await freshGetResponse).finished();
+    await send.waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('[data-phoenix-error="phoenix-rejected"]').isVisible(), true);
+    assert.equal(await page.locator('[data-phoenix-error]').count(), 1);
+    assert.equal(await page.getByRole('link', { name: 'Ver en Phoenix' }).count(), 0);
+    assert.equal(await send.isDisabled(), false);
+    assert.equal(phoenixExports.length, 2);
+    assert.equal(getCount, 3);
+  } finally {
+    releaseGet2();
+    releasePost2();
+  }
+});
+
 test('UI: la acreditación tardía de Phoenix no contamina otra ejecución', { timeout: 120000 }, async t => {
   const firstId = '11111111-1111-1111-1111-111111111111';
   const secondId = '22222222-2222-2222-2222-222222222222';

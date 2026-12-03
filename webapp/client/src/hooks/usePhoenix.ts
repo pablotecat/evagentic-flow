@@ -13,19 +13,25 @@ export type PhoenixPanelState = {
 
 type Loaded = { executionId: string; enabled: boolean; closed: boolean; trace: PhoenixTraceRef | null };
 type ScopedError = { executionId: string; reason: string };
+type Refresh = { visit: number; sendSeq: number };
 
 export function usePhoenix(executionId: string, terminal: boolean): PhoenixPanelState {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [sendingFor, setSendingFor] = useState<string | null>(null);
   const [scopedError, setScopedError] = useState<ScopedError | null>(null);
-  const [nonce, setNonce] = useState(0);
+  const [refresh, setRefresh] = useState<Refresh | null>(null);
   const activeExecutionRef = useRef(executionId);
+  const visitSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const sendSeqRef = useRef(0);
+  const sendingRef = useRef<string | null>(null);
   activeExecutionRef.current = executionId;
 
   useEffect(() => {
+    visitSeqRef.current += 1;
+    loadSeqRef.current += 1;
     sendSeqRef.current += 1;
+    sendingRef.current = null;
     setSendingFor(null);
     setScopedError(null);
     setLoaded(null);
@@ -34,35 +40,56 @@ export function usePhoenix(executionId: string, terminal: boolean): PhoenixPanel
   useEffect(() => {
     let cancelled = false;
     const targetId = executionId;
-    const seq = ++loadSeqRef.current;
     if (!terminal) {
+      loadSeqRef.current += 1;
       setLoaded(null);
       return () => { cancelled = true; };
     }
+    if (sendingRef.current === targetId) {
+      return () => { cancelled = true; };
+    }
+    if (refresh?.visit === visitSeqRef.current && refresh.sendSeq !== sendSeqRef.current) {
+      return () => { cancelled = true; };
+    }
+    const seq = ++loadSeqRef.current;
+    const sendSeq = sendSeqRef.current;
     void (async () => {
       try {
         const body = await api<PhoenixState>(`/api/executions/${encodeURIComponent(targetId)}/phoenix`);
-        if (!cancelled && activeExecutionRef.current === targetId && loadSeqRef.current === seq) {
+        if (
+          !cancelled
+          && activeExecutionRef.current === targetId
+          && loadSeqRef.current === seq
+          && sendSeqRef.current === sendSeq
+        ) {
           setLoaded({ executionId: targetId, enabled: true, closed: body.closed, trace: body.trace ?? null });
           if (body.trace) {
             setScopedError(current => (current?.executionId === targetId ? null : current));
           }
         }
       } catch {
-        if (!cancelled && activeExecutionRef.current === targetId && loadSeqRef.current === seq) {
+        if (
+          !cancelled
+          && activeExecutionRef.current === targetId
+          && loadSeqRef.current === seq
+          && sendSeqRef.current === sendSeq
+        ) {
           setLoaded({ executionId: targetId, enabled: false, closed: false, trace: null });
         }
       }
     })();
     return () => { cancelled = true; };
-  }, [executionId, terminal, nonce]);
+  }, [executionId, terminal, refresh]);
 
   const sending = sendingFor === executionId;
 
   const send = useCallback(() => {
-    if (sendingFor === executionId) return;
+    if (sendingRef.current === executionId) return;
     const targetId = executionId;
+    const visit = visitSeqRef.current;
     const seq = ++sendSeqRef.current;
+    loadSeqRef.current += 1;
+    sendingRef.current = targetId;
     setSendingFor(targetId);
     setScopedError(null);
     void (async () => {
@@ -80,12 +107,13 @@ export function usePhoenix(executionId: string, terminal: boolean): PhoenixPanel
         }
       } finally {
         if (activeExecutionRef.current === targetId && sendSeqRef.current === seq) {
+          sendingRef.current = null;
           setSendingFor(null);
-          setNonce(current => current + 1);
+          setRefresh({ visit, sendSeq: seq });
         }
       }
     })();
-  }, [executionId, sendingFor]);
+  }, [executionId]);
 
   const currentLoaded = loaded?.executionId === executionId ? loaded : null;
   const currentError = scopedError?.executionId === executionId ? scopedError.reason : null;
