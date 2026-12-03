@@ -181,6 +181,39 @@ const traceWithActions = {
   },
 };
 
+const traceWithPartialEnvelope = {
+  ...trace,
+  tree: {
+    sessionIDs: ['ses_ROOTAAAA', 'ses_STEPONLY1'],
+    nodes: [
+      trace.tree.nodes[0],
+      { sessionID: 'ses_STEPONLY1', isViewRoot: false, agentIDs: [], observedParents: ['ses_ROOTAAAA'],
+        delegations: [{ parentSessionID: 'ses_ROOTAAAA', childSessionID: 'ses_STEPONLY1',
+          messageID: 'msg_root_del', callID: 'cal_del_steponly',
+          evidence: { captureID: 'cap-1', arrival: 9, eventID: null, type: 'session.tool.called' } }],
+        relation: 'delegation-call-observed' },
+    ],
+  },
+  timeline: {
+    intervals: [interval('ses_ROOTAAAA', 1700000000100, 1700000004900)],
+    waits: [externalWait('ses_STEPONLY1', { kind: 'form', requestID: 'for_partial1',
+      startedAt: 1700000006500, endedAt: 1700000006700, outcome: 'cancelled' })],
+  },
+  metrics: {
+    steps: [
+      step('ses_ROOTAAAA'),
+      step('ses_STEPONLY1', { messageID: 'msg_steponly_1', startedAt: 1700000002000,
+        streamedAt: 1700000003500, endedAt: 1700000005000, firstFragmentAt: 1700000002100,
+        firstFragmentMs: 100, elapsedMs: 3000 }),
+    ],
+    measurements: [],
+  },
+  tools: { attempts: [
+    toolAttempt('ses_STEPONLY1', { callID: 'cal_partial1', calledAt: 1700000005500,
+      endedAt: 1700000006400 }),
+  ] },
+};
+
 const phoenix = createPhoenix({ baseURL: 'http://127.0.0.1:6100', syntheticProviders: ['synthetic'],
   labels: { providers: ['synthetic'], models: ['synthetic/model-a'],
     tools: ['synthetic.actions.inspect'], skills: ['observed'] } });
@@ -718,6 +751,92 @@ test('separa espera abierta de cerrada/inválida y evita filiación con padre am
   assert.deepEqual(valueOf(executionSpan, 'evagentic.orphaned_references'), { intValue: '6' });
 });
 
+test('la sesión sin intervalo de ejecución conserva la envolvente parcial de pasos y los tiempos exactos de acciones posteriores', () => {
+  const projection = projectPhoenixTrace({ execution, evidence, trace: traceWithPartialEnvelope, phoenix });
+  assert.ok(projection.ok);
+  const spans = projection.payload.resourceSpans[0].scopeSpans[0].spans;
+  const valueOf = (span, key) => span.attributes.find(attribute => attribute.key === key)?.value;
+  const executionSpan = spans.find(span => span.name === 'execution');
+  const sessionSpans = spans.filter(span => span.name === 'session');
+  assert.equal(sessionSpans.length, 2, 'both the root and the accredited child without session interval must project');
+  const rootSession = sessionSpans.find(span => valueOf(span, 'evagentic.relation')?.stringValue === 'view-root');
+  const childSession = sessionSpans.find(
+    span => valueOf(span, 'evagentic.relation')?.stringValue === 'delegation-call-observed',
+  );
+  assert.ok(rootSession && childSession);
+  assert.equal(childSession.parentSpanId, rootSession.spanId);
+  assert.equal(childSession.startTimeUnixNano, '1700000002000000000',
+    'the partial session envelope must start at its first observed step');
+  assert.equal(childSession.endTimeUnixNano, '1700000005000000000',
+    'the partial session envelope must not stretch to cover actions after the last step');
+
+  const childStep = spans.find(span => span.name === 'model-step' && span.parentSpanId === childSession.spanId);
+  assert.ok(childStep);
+  assert.equal(childStep.startTimeUnixNano, '1700000002000000000');
+  assert.equal(childStep.endTimeUnixNano, '1700000005000000000');
+
+  const lateAttempt = spans.find(span => span.name === 'tool-attempt');
+  assert.ok(lateAttempt);
+  assert.equal(lateAttempt.parentSpanId, childSession.spanId);
+  assert.equal(lateAttempt.startTimeUnixNano, '1700000005500000000',
+    'the tool attempt after the last step must keep its exact calledAt');
+  assert.equal(lateAttempt.endTimeUnixNano, '1700000006400000000',
+    'the tool attempt after the last step must keep its exact endedAt');
+  assert.ok(BigInt(lateAttempt.startTimeUnixNano) > BigInt(childSession.endTimeUnixNano),
+    'the late action remains outside the unstretched partial session envelope');
+  assert.deepEqual(valueOf(childSession, 'evagentic.tool_attempts_success'), { intValue: '1' });
+
+  const lateWait = spans.find(span => span.name === 'wait');
+  assert.ok(lateWait);
+  assert.equal(lateWait.parentSpanId, childSession.spanId);
+  assert.equal(lateWait.startTimeUnixNano, '1700000006500000000',
+    'the wait after the last step must keep its exact startedAt');
+  assert.equal(lateWait.endTimeUnixNano, '1700000006700000000',
+    'the wait after the last step must keep its exact endedAt');
+  assert.ok(BigInt(lateWait.startTimeUnixNano) > BigInt(childSession.endTimeUnixNano));
+
+  assert.equal(executionSpan.startTimeUnixNano, '1700000000100000000');
+  assert.equal(executionSpan.endTimeUnixNano, '1700000006700000000',
+    'the execution envelope must span min(start)..max(end) without summing overlapping branches');
+  assert.equal(valueOf(executionSpan, 'evagentic.incomplete_sessions_omitted'), undefined);
+  assert.equal(valueOf(executionSpan, 'evagentic.orphaned_references'), undefined);
+
+  const serialized = JSON.stringify(projection.payload);
+  for (const forbidden of ['ses_STEPONLY1', 'msg_steponly_1', 'cal_partial1', 'for_partial1']) {
+    assert.ok(!serialized.includes(forbidden), `payload leaked ${forbidden}`);
+  }
+  const repeated = projectPhoenixTrace({ execution, evidence, trace: traceWithPartialEnvelope, phoenix });
+  assert.deepEqual(repeated.payload, projection.payload);
+
+  const rootStepOnlyTrace = {
+    ...traceWithPartialEnvelope,
+    tree: { sessionIDs: ['ses_ROOTAAAA'], nodes: [trace.tree.nodes[0]] },
+    timeline: {
+      intervals: [],
+      waits: [externalWait('ses_ROOTAAAA', { kind: 'form', requestID: 'for_root_late',
+        startedAt: 1700000005100, endedAt: 1700000005400, outcome: 'cancelled' })],
+    },
+    metrics: { steps: [step('ses_ROOTAAAA')], measurements: [] },
+    tools: { attempts: [toolAttempt('ses_ROOTAAAA', { callID: 'cal_root_late',
+      calledAt: 1700000004300, endedAt: 1700000004800 })] },
+  };
+  const rootOnly = projectPhoenixTrace({ execution, evidence, trace: rootStepOnlyTrace, phoenix });
+  assert.ok(rootOnly.ok, 'a root session without execution interval must still project its observed step and actions');
+  const rootOnlySpans = rootOnly.payload.resourceSpans[0].scopeSpans[0].spans;
+  const rootOnlySession = rootOnlySpans.find(span => span.name === 'session');
+  const rootOnlyAttempt = rootOnlySpans.find(span => span.name === 'tool-attempt');
+  const rootOnlyWait = rootOnlySpans.find(span => span.name === 'wait');
+  const rootOnlyExecution = rootOnlySpans.find(span => span.name === 'execution');
+  assert.equal(rootOnlySession.startTimeUnixNano, '1700000001000000000');
+  assert.equal(rootOnlySession.endTimeUnixNano, '1700000004000000000');
+  assert.equal(rootOnlyAttempt.startTimeUnixNano, '1700000004300000000');
+  assert.equal(rootOnlyAttempt.endTimeUnixNano, '1700000004800000000');
+  assert.equal(rootOnlyWait.startTimeUnixNano, '1700000005100000000');
+  assert.equal(rootOnlyWait.endTimeUnixNano, '1700000005400000000');
+  assert.equal(rootOnlyExecution.startTimeUnixNano, '1700000001000000000');
+  assert.equal(rootOnlyExecution.endTimeUnixNano, '1700000005400000000');
+});
+
 test('la elegibilidad rechaza fuente desconocida, proveedor ajeno y mediciones no acreditadas', () => {
   assert.deepEqual(phoenixEligibility(phoenix, trace, execution), { ok: true });
   const foreignOnly = { ...trace, metrics: { steps: [step('ses_ROOTAAAA',
@@ -794,6 +913,47 @@ test('el envío OTLP Protobuf acredita en GraphQL Relay Connection con consisten
 
   const direct = await verifyPhoenixTrace(receiverPhx, verified.traceID);
   assert.deepEqual(direct, { ok: true });
+});
+
+test('el receptor simulado recibe la envolvente parcial sin estirar y las acciones posteriores con sus tiempos exactos', async t => {
+  const receiver = await startPhoenixReceiver(t, { find: true });
+  const receiverPhx = receiverPhoenix(receiver.baseURL);
+  const partial = projectPhoenixTrace({ execution, evidence, trace: traceWithPartialEnvelope, phoenix });
+  assert.ok(partial.ok);
+
+  const verified = await sendPhoenixTrace(receiverPhx, partial, { verifyTimeoutMs: 1000, verifyIntervalMs: 25 });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.delivery, 'otlp');
+  assert.equal(verified.viewerURL, `${receiver.baseURL}/redirects/traces/${verified.traceID}`);
+
+  const otlpRequest = receiver.requests.find(item => item.url === '/v1/traces');
+  assert.equal(otlpRequest.contentType, 'application/x-protobuf');
+  assert.deepEqual(otlpRequest.decoded, partial.payload);
+  const spans = otlpRequest.decoded.resourceSpans[0].scopeSpans[0].spans;
+  const valueOf = (span, key) => span.attributes.find(attribute => attribute.key === key)?.value;
+  for (const span of spans) {
+    assert.ok(PHOENIX_SPAN_NAMES.has(span.name), `unexpected span name ${span.name}`);
+    for (const attribute of span.attributes) {
+      assert.ok(PHOENIX_ALLOWED_ATTRIBUTES.has(attribute.key), `unexpected attribute ${attribute.key}`);
+    }
+  }
+  const executionSpan = spans.find(span => span.name === 'execution');
+  const childSession = spans.find(
+    span => span.name === 'session' && valueOf(span, 'evagentic.relation')?.stringValue === 'delegation-call-observed',
+  );
+  const lateAttempt = spans.find(span => span.name === 'tool-attempt');
+  const lateWait = spans.find(span => span.name === 'wait');
+  assert.equal(spans.filter(span => span.name === 'session').length, 2);
+  assert.equal(childSession.startTimeUnixNano, '1700000002000000000');
+  assert.equal(childSession.endTimeUnixNano, '1700000005000000000');
+  assert.equal(lateAttempt.parentSpanId, childSession.spanId);
+  assert.equal(lateAttempt.startTimeUnixNano, '1700000005500000000');
+  assert.equal(lateAttempt.endTimeUnixNano, '1700000006400000000');
+  assert.equal(lateWait.parentSpanId, childSession.spanId);
+  assert.equal(lateWait.startTimeUnixNano, '1700000006500000000');
+  assert.equal(lateWait.endTimeUnixNano, '1700000006700000000');
+  assert.equal(executionSpan.startTimeUnixNano, '1700000000100000000');
+  assert.equal(executionSpan.endTimeUnixNano, '1700000006700000000');
 });
 
 test('repetir el envío de una traza ya acreditada no vuelve a entregar OTLP', async t => {

@@ -120,12 +120,25 @@ reintentos (issue #57), y tampoco el cálculo del intervalo al primer fragmento 
     vistas son derivaciones propias del visor sobre los spans recibidos: la proyección no suma ramas
     solapadas, no incluye intervalos abiertos ni publica tasas de fallos o guardrails. La fuente
     fiel para intervalos abiertos, contenido autorizado y detalle forense sigue siendo la webapp.
+  - **Envolvente parcial de sesión (#61, opción conservadora A):** cuando una sesión carece de
+    intervalo de ejecución acreditado (`session.execution.started`/terminal), su span `session`
+    conserva la envolvente parcial formada sólo por sus pasos de modelo observados (`model-step`),
+    sin estirarla para cubrir acciones posteriores, sin inventar extremos ni sumar ramas
+    concurrentes, y sin añadir atributos ni nombres de span nuevos. Las acciones válidas
+    (`tool-attempt`, `wait`) de esa sesión conservan sus propios tiempos observados y pueden quedar
+    fuera de esa envolvente parcial (extendiendo sólo la envolvente `execution`). Dado que Phoenix
+    deriva `end − start` de forma genérica sin expresar acreditación temporal según fuente, la
+    latencia derivada del span `session` **no acredita la duración total de la sesión**; la fuente
+    fiel sigue siendo el lector y la webapp (documentado también en
+    [`docs/metrics-inventory.md`](../metrics-inventory.md)).
 - **Cobertura verdadera en este corte:**
   - Verificado con pruebas automatizadas offline y contra instancia OpenCode aislada + receptor
     local: proyección cerrada de árbol desde `--metrics`, delegación concurrente real + hijos
     `parent-observed-call-unknown`, herramientas de hijos, skills observadas vs disponibles/admitidas,
     separación de esperas abiertas/cerradas/inválidas, rechazo de filiación ambigua o identidad
-    insuficiente, `content-filter` sin tasa de guardrails/evaluación, y UI de herramientas.
+    insuficiente, `content-filter` sin tasa de guardrails/evaluación, envolvente parcial de sesión
+    sin intervalo acreditado con acciones posteriores fuera de la envolvente (#61), y UI de
+    herramientas.
   - La prueba opt-in contra Phoenix real (`test/phoenix-real.test.mjs`) queda preparada y verificada
     en sintaxis/carga (omitida sin `EVAGENTIC_PHOENIX_REAL_URL`), pendiente de ejecución por el
     orquestador contra la instancia local dedicada.
@@ -134,3 +147,8 @@ reintentos (issue #57), y tampoco el cálculo del intervalo al primer fragmento 
     `time_to_first_fragment_ms`), intacto en este corte.
   - **#57:** transporte OTLP, reintentos, reenvío idempotente y comportamiento tras reinicios (deja
     reservado el número ADR 0015 para esa issue).
+  - **#61:** cerrado por opción conservadora A (documental y regresión): se conserva la proyección
+    y relaciones existentes sin nuevos atributos ni cambios en la verificación de #57, documentando
+    arriba y en [`docs/metrics-inventory.md`](../metrics-inventory.md) la envolvente parcial basada
+    en pasos observados, que las acciones posteriores conservan sus propios tiempos fuera de ella y
+    que la latencia derivada de Phoenix no acredita la duración total de la sesión.

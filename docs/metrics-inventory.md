@@ -113,7 +113,8 @@ la captura no permite medirla.
 | Duración de paso (`elapsedMs`) | primer despacho comparable → desenlace, `sourceTime` | paso | lect., webapp | incluye esperas de reintento; sin primer despacho comparable ⇒ `dispatch-order-not-established` o `dispatch-measurement-not-observed`; orden no acreditado ⇒ `step-duration-order-not-established` |
 | Cuerpo del proveedor (`providerBodyMs`) | inicio observado del despacho único → `streamed` | paso | lect., webapp | sólo con un único despacho; varios despachos ⇒ nulo (`multiple-dispatches-body-duration-not-attributable`); **no se exporta** |
 | Tiempo hasta el primer fragmento observado (`firstFragmentMs`) | despacho → primer sobre `session.text.delta` inequívocamente asociado, mismo diario y segmento | paso | lect., webapp, fénix (`evagentic.time_to_first_fragment_ms` sólo si está acreditado) | no son sustitutos el inicio de bloque, el fin del cuerpo, la hora de escritura del diario ni el fin del paso; asociación ambigua, reintentos o límites múltiples ⇒ sin medida con motivo; no es TTFT ni tiempo hasta el renderizado; nunca se proyecta texto del fragmento |
-| Intervalo de ejecución | pares `session.execution.started`/terminal dentro del mismo diario, proyecto, sesión y agregado | sesión | lect., webapp, fénix (envolvente de sesión/span de sesión) | `intervalRef` no es un ID causal de ejecución; un nuevo inicio deja abierto el anterior; huecos declarados no se cruzan |
+| Intervalo de ejecución | pares `session.execution.started`/terminal dentro del mismo diario, proyecto, sesión y agregado | sesión | lect., webapp, fénix (envolvente de sesión/span de sesión) | `intervalRef` no es un ID causal de ejecución; un nuevo inicio deja abierto el anterior; huecos declarados no se cruzan; en Phoenix, si falta este intervalo, el span `session` usa la envolvente parcial basada en pasos observados (fila siguiente) |
+| Envolvente parcial de sesión (sólo pasos) | unión de intervalos válidos de pasos observados de una sesión sin intervalo de ejecución acreditado | sesión | lect. (pasos), webapp (línea temporal), fénix (span `session` parcial, #61) | basada sólo en pasos observados: no se estira para cubrir acciones posteriores, no inventa extremos ni suma ramas; una acción (`tool-attempt`/`wait`) puede quedar fuera con sus propios tiempos exactos; la latencia derivada por Phoenix (`end − start`) **no acredita la duración total de la sesión** (Phoenix no expresa acreditación temporal según fuente; la fuente fiel sigue siendo lector/webapp) |
 | Duración de espera externa | solicitud → réplica/cancelación (`sourceTime`) por `requestID` | espera (permiso/formulario) | lect., webapp, fénix (sólo esperas cerradas válidas) | esperas abiertas ⇒ `waiting-external-decision` con total y desenlace desconocidos; una espera no prueba que las demás ramas hayan parado |
 | Duración de intento de herramienta | `calledAt` → desenlace terminal (`sourceTime`) | intento (sesión+mensaje+llamada) | lect. (`--metrics`), fénix (span `tool-attempt`); UI sólo muestra marcas de tiempo | el lector `--metrics` calcula `elapsedMs`, pero la pestaña `Herramientas e intentos` usa `--tools` y sólo muestra las marcas `startedAt`/`calledAt`/`endedAt`; inicio de ejecución real no observado; sin desenlace ⇒ sin extremo y sin span |
 | Duración total del flujo | no existe | — | **no med.** | `flowElapsedMs: null` («los límites causales del flujo no se exponen»): no se suman ramas concurrentes ni se resta espera compartida; la envolvente del span `execution` es un intervalo transcurrido, no tiempo de CPU ni suma |
@@ -174,6 +175,13 @@ tokens de entrada/salida, coste estimado de OpenCode, desenlace, `finish`,
 - Los acumulados, latencias, percentiles, costes derivados o totales que muestre
   Phoenix son cálculos del visor sobre los spans recibidos; no replican la semántica de
   la evidencia (esperas abiertas, intentos sin desenlace, uso auxiliar, ambigüedad).
+- La latencia que Phoenix deriva de un span es un cálculo genérico `end − start` sobre
+  los extremos observados recibidos y **no acredita la duración total de la sesión ni
+  del flujo**: cuando una sesión carece de intervalo de ejecución acreditado, su span
+  `session` conserva la envolvente parcial basada en pasos observados, una acción
+  posterior puede quedar fuera con sus propios tiempos exactos y Phoenix no expresa
+  acreditación temporal según fuente (ADR
+  [0016](adr/0016-explorar-acciones-esperas-y-fallos.md), #61).
 - Un atributo ausente en Phoenix es indistinguible entre «desconocido» y «etiqueta
   fuera de la lista cerrada»; la webapp conserva el motivo exacto de cada ausencia.
 - El coste de OpenCode y el que Phoenix calcule aparte se distinguen por base y fuente
