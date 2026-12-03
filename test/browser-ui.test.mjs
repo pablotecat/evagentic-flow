@@ -4146,22 +4146,32 @@ test('UI: el aviso de envío fallido de Phoenix se retira cuando el GET posterio
   const traceID = 'c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6';
   const viewerURL = `http://127.0.0.1:6006/redirects/traces/${traceID}`;
   const phoenix = { trace: null };
+  let releaseAccreditedGet;
+  const accreditedGetGate = new Promise(resolve => { releaseAccreditedGet = resolve; });
   const { app, page, phoenixExports } = await openUi(t, {
     list: () => jsonResponse({ executions: [execution('11111111-1111-1111-1111-111111111111')] }),
-    phoenix: () => (phoenix.trace
-      ? jsonResponse({ enabled: true, closed: true, query: 'verified', trace: phoenix.trace })
-      : jsonResponse({ enabled: true, closed: true, query: 'not-found', trace: null })),
+    phoenix: async () => {
+      if (phoenix.trace) {
+        await accreditedGetGate;
+        return jsonResponse({ enabled: true, closed: true, query: 'verified', trace: phoenix.trace });
+      }
+      return jsonResponse({ enabled: true, closed: true, query: 'trace-not-verified', trace: null });
+    },
     phoenixExport: () => {
       phoenix.trace = { traceID, viewerURL };
       return jsonResponse({ error: 'export-unconfirmed', reason: 'phoenix-unreachable' }, 502);
     },
   });
-  await page.goto(`${app.url}/#/executions/11111111-1111-1111-1111-111111111111/conversation`);
-  await page.getByRole('heading', { name: 'Ejecución 11111111' }).waitFor();
-  const send = page.getByRole('button', { name: 'Enviar a Phoenix' });
-  await send.waitFor();
-  await send.click();
-  await page.locator('[data-phoenix-error="phoenix-unreachable"]').waitFor();
+  try {
+    await page.goto(`${app.url}/#/executions/11111111-1111-1111-1111-111111111111/conversation`);
+    await page.getByRole('heading', { name: 'Ejecución 11111111' }).waitFor();
+    const send = page.getByRole('button', { name: 'Enviar a Phoenix' });
+    await send.waitFor();
+    await send.click();
+    await page.locator('[data-phoenix-error="phoenix-unreachable"]').waitFor();
+  } finally {
+    releaseAccreditedGet();
+  }
 
   const link = page.getByRole('link', { name: 'Ver en Phoenix' });
   await link.waitFor();
@@ -4190,12 +4200,13 @@ test('UI: el aviso y reintento de Phoenix se mantienen mientras el GET no acredi
   await send.waitFor();
   const initialGets = phoenixGets.length;
 
+  const refreshResponse = page.waitForResponse(response =>
+    response.request().method() === 'GET'
+    && new URL(response.url()).pathname === '/api/executions/11111111-1111-1111-1111-111111111111/phoenix'
+    && response.status() === 200);
   await send.click();
   await page.locator('[data-phoenix-error="phoenix-unreachable"]').waitFor();
-  const deadline = Date.now() + 5000;
-  while (phoenixGets.length <= initialGets && Date.now() < deadline) {
-    await page.waitForTimeout(50);
-  }
+  await refreshResponse;
   assert.ok(phoenixGets.length > initialGets);
   await page.waitForTimeout(150);
   assert.ok(await page.locator('[data-phoenix-error="phoenix-unreachable"]').isVisible());
