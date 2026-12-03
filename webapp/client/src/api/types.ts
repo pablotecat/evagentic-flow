@@ -268,6 +268,13 @@ export type TokenCounts = {
   cache: { read: number; write: number };
 };
 
+export type TokenSums = {
+  input: number | null;
+  output: number | null;
+  reasoning: number | null;
+  cache: { read: number | null; write: number | null };
+};
+
 export type TokensMetric = MetricEntry<TokenCounts> & { basis?: string; providerReported?: null };
 
 export type CostMetric = MetricEntry<number> & { basis?: string };
@@ -386,7 +393,7 @@ export type ModelUsageFigure<T> = {
 export type ModelUsage = {
   model: ModelIdentity | null;
   steps: ModelUsageStep[];
-  tokens: ModelUsageFigure<TokenCounts>;
+  tokens: ModelUsageFigure<TokenSums>;
   costUSD: ModelUsageFigure<number>;
   ambiguousSteps: number;
   failedWithConsumption: number;

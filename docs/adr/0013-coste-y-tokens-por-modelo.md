@@ -20,17 +20,26 @@ sustituye las decisiones del
   sumas por categoría (entrada, salida, razonamiento, caché lectura/escritura) y de coste, con
   cuántos pasos componen cada cifra, cuántos quedaron sin consumo informado, los ambiguos
   excluidos y los fallidos con consumo observado, además de la referencia por índice a cada
-  paso de `metrics.steps` para identificarlo.
+  paso de `metrics.steps` para identificarlo. Una categoría sin observaciones de
+  `metrics.models[].tokens` permanece `null`, nunca cero, y el tipo del contrato de la
+  respuesta lo declara así, alineado con el resto de la proyección (atributo omitido, no
+  cero).
 - **Rotulado conservador.** El coste agrupado hereda el rotulo de estimación del runtime —
   «estimación de OpenCode, no una factura ni una medición verificada del proveedor»— y los
   tokens, el de «tokens normalizados que informa el runtime de OpenCode», igual que la vista
   por paso. La suma de ceros informados sigue siendo un cero observado; una ausencia nunca se
-  imprime como cero.
-- **Sólo el resultado por paso se agrega.** Las sumas leen únicamente el consumo publicado a
-  nivel de paso (su primer resultado observado), nunca los despachos, los reintentos ni los
-  resultados adicionales: esas acciones relacionadas no duplican categorías ni consumo. Los
-  acumulados de sesión (`session.usage.updated`) y la compactación no se mezclan con los pasos:
-  siguen publicándose como mediciones adicionales y fuera del agregado por modelo.
+  imprime como cero. El coste se presenta en toda la vista de métricas con un formato
+  compartido que no muestra el ruido de la aritmética binaria como precisión de la estimación
+  (la suma sintética de 0,05 + 0,01 USD se muestra 0,06 USD), no presenta como cero un
+  positivo menor que 0,0000005 USD y distingue siempre el cero informado de la ausencia
+  («desconocido»); el recorte es sólo de presentación, la respuesta de la API conserva la
+  suma bruta.
+- **Sólo el resultado único observado del paso se agrega.** Las sumas leen únicamente el
+  consumo publicado a nivel de paso por su único resultado observado, nunca los despachos, los
+  reintentos ni los resultados adicionales: si el paso tiene varios resultados sin colapsar,
+  es ambiguo y su consumo no se suma. Los acumulados de sesión (`session.usage.updated`) y la
+  compactación no se mezclan con los pasos: siguen publicándose como mediciones adicionales y
+  fuera del agregado por modelo.
 - **Exclusiones y conservaciones explícitas.** Un paso con desenlace ambiguo (resultados
   múltiples sin colapsar) queda excluido del agregado y contado aparte con su motivo; un paso
   fallido conserva su consumo observado en las sumas y se contabiliza como «fallido con consumo
@@ -63,6 +72,14 @@ sustituye las decisiones del
   forma independiente (incluido el papel de pasos fallidos), rótulos de estimación de OpenCode y
   tokens normalizados, exclusión de columnas dinámicas ajenas al agregado v1 y no mezcla de
   acumulados de sesión ni compactación.
+- El seguimiento [#59](https://github.com/pablotecat/evagentic-flow/issues/59) añade a ambas
+  fronteras la presentación y el contrato del coste agregado: una suma decimal sintética
+  (0,05 + 0,01 USD) que la API devuelve sin redondear y la UI muestra sin el ruido binario, un
+  coste positivo menor que 0,0000005 USD que no se presenta como cero, el cero informado
+  distinto de la ausencia, y las categorías `null` de `metrics.models[].tokens` (contrato
+  tipado) sin ceros fabricados. Las mismas pruebas verifican que la inclusión de pasos, los
+  denominadores independientes de tokens y coste, y los valores y referencias de la evidencia
+  original no cambian.
 - El proveedor HTTP sintético (`postman/mocks/synthetic-model/default.js`) admite el segundo
   identificador de modelo (eco del modelo solicitado en la respuesta) y una rama de delegación
   con uso informado por hijo, marcador `SYNTHETIC_USAGE_TREE`; `test/support/instance.mjs` expone
@@ -75,7 +92,8 @@ sustituye las decisiones del
   cifra del modelo en el alcance consultado; el desglose fino sigue en la tabla por paso.
 - El contrato de agregado v1 cubre las cinco categorías base de tokens (entrada, salida,
   razonamiento, caché lectura y caché escritura) y tolera objetos de tokens parciales sin
-  fabricar ceros.
+  fabricar ceros: una categoría sin observaciones es `null` en `metrics.models[].tokens`,
+  también en el tipo del contrato de la respuesta de la webapp.
 - El coste del runtime sólo existe cuando el proveedor informa uso y el modelo tiene tarifa
   configurada; sin tarifa el coste de ese modelo permanece ausente, no cero, aunque los tokens
   se sumen.

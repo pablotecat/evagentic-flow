@@ -2340,7 +2340,7 @@ test('UI: coste estimado y tokens por modelo con desconocido aparte, ceros infor
     const microRow = rows.nth(3);
     assert.equal(await microRow.locator('[data-usage-token="input"]').innerText(), '4');
     const microCost = await microRow.locator('[data-model-usage-cost]').innerText();
-    assert.equal(microCost, '4e-7 USD', 'a positive cost below 5e-7 must not round to 0 USD');
+    assert.equal(microCost, '0.0000004 USD', 'a positive cost below 5e-7 must not round to 0 USD');
     assert.notEqual(microCost, '0 USD');
     assert.notEqual(microCost, 'desconocido');
 
@@ -2374,6 +2374,135 @@ test('UI: coste estimado y tokens por modelo con desconocido aparte, ceros infor
     assert.ok(detailsText.includes('msg_m6'));
     assert.ok(detailsText.includes('ambiguo excluido del agregado'));
     assert.equal(await page.locator('details[data-model-usage-details] summary').count(), 5);
+  });
+
+const missingTokensMetric = () => ({ ...metric(null, null, 'model-step'),
+  basis: 'runtime-normalized-unverified', providerReported: null });
+const missingCostMetric = () => ({ ...metric(null, null, 'model-step'), basis: 'runtime-estimate-not-invoice' });
+
+test('UI: el coste compartido omite el ruido binario, no redondea a cero positivos pequeños y separa cero de ausencia',
+  { timeout: 120000 }, async t => {
+    const traced = 'eeeeffff-4e4e-4e4e-84e4-4e4e4e4e4e4e';
+    const alpha = { providerID: 'synthetic', id: 'alpha' };
+    const zero = { providerID: 'synthetic', id: 'zero' };
+    const micro = { providerID: 'synthetic', id: 'micro' };
+    const absent = { providerID: 'synthetic', id: 'absent' };
+    const partial = { providerID: 'synthetic', id: 'partial' };
+    const partialTokens = { input: 9, output: 4, reasoning: null, cache: { read: null, write: null } };
+    const steps = [
+      usageStep(0, alpha, { tokens: usageStepMetric(usageTokens(10, 2), 'tokens'),
+        costUSD: usageStepMetric(0.05, 'cost') }),
+      usageStep(1, alpha, { tokens: usageStepMetric(usageTokens(5, 1), 'tokens'),
+        costUSD: usageStepMetric(0.01, 'cost') }),
+      usageStep(2, micro, { tokens: usageStepMetric(usageTokens(4, 1), 'tokens'),
+        costUSD: usageStepMetric(4e-7, 'cost') }),
+      usageStep(3, zero, { tokens: usageStepMetric(usageTokens(3, 1), 'tokens'),
+        costUSD: usageStepMetric(0, 'cost') }),
+      usageStep(4, absent, { tokens: missingTokensMetric(), costUSD: missingCostMetric(), outcome: 'not-observed',
+        state: null, finish: null, startedAt: null, endedAt: null, elapsedMs: null }),
+      usageStep(5, partial, { tokens: usageStepMetric(partialTokens, 'tokens'), costUSD: missingCostMetric() }),
+    ];
+    const groups = [
+      { model: absent, steps: [usageModelStep(4, 'not-observed', false, false)],
+        tokens: { value: null, contributingSteps: 0, unknownSteps: 1 },
+        costUSD: { value: null, contributingSteps: 0, unknownSteps: 1 },
+        ambiguousSteps: 0, failedWithConsumption: 0 },
+      { model: alpha, steps: [usageModelStep(0, 'ended', true, true), usageModelStep(1, 'ended', true, true)],
+        tokens: { value: usageTokens(15, 3), contributingSteps: 2, unknownSteps: 0 },
+        costUSD: { value: 0.05 + 0.01, contributingSteps: 2, unknownSteps: 0 },
+        ambiguousSteps: 0, failedWithConsumption: 0 },
+      { model: micro, steps: [usageModelStep(2, 'ended', true, true)],
+        tokens: { value: usageTokens(4, 1), contributingSteps: 1, unknownSteps: 0 },
+        costUSD: { value: 4e-7, contributingSteps: 1, unknownSteps: 0 },
+        ambiguousSteps: 0, failedWithConsumption: 0 },
+      { model: partial, steps: [usageModelStep(5, 'ended', true, false)],
+        tokens: { value: partialTokens, contributingSteps: 1, unknownSteps: 0 },
+        costUSD: { value: null, contributingSteps: 0, unknownSteps: 1 },
+        ambiguousSteps: 0, failedWithConsumption: 0 },
+      { model: zero, steps: [usageModelStep(3, 'ended', true, true)],
+        tokens: { value: usageTokens(3, 1), contributingSteps: 1, unknownSteps: 0 },
+        costUSD: { value: 0, contributingSteps: 1, unknownSteps: 0 },
+        ambiguousSteps: 0, failedWithConsumption: 0 },
+    ];
+    const overrides = {
+      list: () => jsonResponse({ executions: [execution(traced, { status: 'succeeded', sessionID: sessions.root })] }),
+      detail: id => jsonResponse({ ...detail(id), execution: execution(id, { status: 'succeeded', sessionID: sessions.root }) }),
+      trace: traceId => jsonResponse({ ...fullTrace(traceId),
+        metrics: { steps, models: groups, measurements: [], pendingInbox: [], coverage: metricsFixture().coverage } }),
+    };
+    const page = (await openTraceTab(t, overrides, traced)).page;
+    await page.getByRole('tablist', { name: 'Dimensiones diagnósticas de la traza' })
+      .getByRole('tab', { name: 'Métricas' }).click();
+    await page.waitForFunction(() => document.querySelector('#traza-tab-metrics')?.getAttribute('aria-selected') === 'true');
+    await page.locator('table[data-metrics-models]').waitFor();
+
+    const rows = page.locator('[data-model-usage-row]');
+    assert.equal(await rows.count(), 5, 'the shared cost format must not change model grouping');
+    assert.deepEqual(await rows.locator('[data-model-usage-label]').allInnerTexts(),
+      ['synthetic/absent', 'synthetic/alpha', 'synthetic/micro', 'synthetic/partial', 'synthetic/zero']);
+
+    const alphaRow = rows.nth(1);
+    assert.equal(await alphaRow.locator('[data-usage-token="input"]').innerText(), '15');
+    assert.equal(await alphaRow.locator('[data-usage-token="output"]').innerText(), '3');
+    assert.equal(await alphaRow.locator('[data-model-usage-cost]').innerText(), '0.06 USD',
+      'the synthetic decimal sum 0.05 + 0.01 must not show floating-point noise as precision');
+    assert.ok((await alphaRow.locator('[data-model-usage-composition]').innerText())
+      .includes('2 pasos · tokens: 2 con dato, 0 sin dato · coste: 2 con dato, 0 sin dato'),
+      'token and cost denominators must stay independent from the shared format');
+
+    const microRow = rows.nth(2);
+    assert.equal(await microRow.locator('[data-model-usage-cost]').innerText(), '0.0000004 USD',
+      'a positive cost below 5e-7 must not render as zero nor as exponential noise');
+    assert.notEqual(await microRow.locator('[data-model-usage-cost]').innerText(), '0 USD');
+    assert.notEqual(await microRow.locator('[data-model-usage-cost]').innerText(), 'desconocido');
+
+    const partialRow = rows.nth(3);
+    assert.equal(await partialRow.locator('[data-usage-token="input"]').innerText(), '9');
+    assert.equal(await partialRow.locator('[data-usage-token="output"]').innerText(), '4');
+    for (const column of ['reasoning', 'cache.read', 'cache.write']) {
+      assert.equal(await partialRow.locator(`[data-usage-token="${column}"]`).innerText(), 'desconocido',
+        'an unknown category of metrics.models[].tokens must render as unknown, never as a fabricated zero');
+    }
+    assert.equal(await partialRow.locator('[data-model-usage-cost]').innerText(), 'desconocido');
+
+    const zeroRow = rows.nth(4);
+    assert.equal(await zeroRow.locator('[data-model-usage-cost]').innerText(), '0 USD');
+    assert.ok(!(await zeroRow.locator('[data-model-usage-cost]').innerText()).includes('desconocido'),
+      'a reported zero cost must not render as unknown');
+
+    const absentRow = rows.nth(0);
+    for (const column of ['input', 'output', 'reasoning', 'cache.read', 'cache.write']) {
+      assert.equal(await absentRow.locator(`[data-usage-token="${column}"]`).innerText(), 'desconocido');
+    }
+    assert.equal(await absentRow.locator('[data-model-usage-cost]').innerText(), 'desconocido');
+    assert.notEqual(await absentRow.locator('[data-model-usage-cost]').innerText(), '0 USD',
+      'a missing cost must not render as a reported zero');
+
+    const stepRows = page.locator('[data-metric-step-row]');
+    assert.equal(await stepRows.count(), 6, 'the shared cost format must not change step inclusion');
+    assert.equal(await stepRows.nth(0).locator('[data-metric-cost]').innerText(), '0.05 USD',
+      'the original evidence value of the step must stay visible');
+    assert.equal(await stepRows.nth(1).locator('[data-metric-cost]').innerText(), '0.01 USD');
+    assert.equal(await stepRows.nth(2).locator('[data-metric-cost]').innerText(), '0.0000004 USD');
+    for (const column of ['reasoning', 'cache.read', 'cache.write']) {
+      assert.equal(await stepRows.nth(5).locator(`[data-token-column="${column}"]`).innerText(), 'desconocido');
+    }
+
+    const alphaDetails = page.locator('details[data-model-usage-details]').nth(1);
+    assert.ok((await alphaDetails.locator('summary').innerText()).includes('coste: 2 (0.06 USD)'));
+    await alphaDetails.locator('summary').click();
+    const detailsText = await alphaDetails.innerText();
+    assert.ok(detailsText.includes('msg_m0'));
+    assert.ok(detailsText.includes('msg_m1'));
+
+    await page.locator('details[data-metric-details] summary').nth(0).click();
+    const firstStepDetails = await page.locator('details[data-metric-details]').nth(0).innerText();
+    assert.ok(firstStepDetails.includes('cap-t · fila 40'),
+      'the original evidence reference of the step must stay visible');
+
+    const notices = await page.locator('section[aria-label="Coste estimado y tokens por modelo"]').innerText();
+    assert.ok(notices.includes('sin el ruido de la aritmética de coma flotante'));
+    assert.ok(notices.includes('sin redondear a cero un positivo pequeño'));
   });
 
 const skillFixture = id => ({

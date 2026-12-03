@@ -1322,6 +1322,165 @@ test('la proyección backend por modelo separa desconocido, ambiguo, fallido, au
     assert.equal(unrelatedRes.body.error, 'session-not-in-execution');
   });
 
+test('el contrato por modelo conserva la suma bruta del coste y distingue cero informado, positivo pequeño y ausencia',
+  { timeout: 60000 }, async t => {
+    const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
+      ? join(process.env.LOCALAPPDATA, 'Temp/opencode') : tmpdir());
+    const root = await mkdtemp(join(temporary, 'webapp-models-contract-'));
+    const projectDirectory = join(root, 'project');
+    const captureDirectory = join(root, 'captures');
+    const dataDirectory = join(root, 'data');
+    await Promise.all([
+      mkdir(projectDirectory, { recursive: true }),
+      mkdir(captureDirectory, { recursive: true }),
+      mkdir(dataDirectory, { recursive: true }),
+    ]);
+    const captureID = '12121212-3434-4545-8666-777777777777';
+    const rootSessionID = 'ses_root_contract';
+    const executionID = 'exec-models-contract';
+    let arrival = 0;
+    let clock = 1710000000000;
+    const tok = (input, output, reasoning = 0, read = 0, write = 0) => ({ input, output,
+      reasoning, cache: { read, write } });
+    const rows = [{
+      schemaVersion: 1, captureID, arrival: ++arrival, observedAt: clock, type: 'recorder.ready',
+      runtimeVersion: '2.1.2', sdkVersion: '2.1.2',
+      coverage: { replay: false, content: [], excluded: [], executionID: 'not-exposed',
+        ordering: 'arrival-is-not-causality' },
+    }];
+    const eventRow = (sessionID, messageID, type, extra = {}) => {
+      clock += 10;
+      const row = {
+        schemaVersion: 1, captureID, arrival: ++arrival, observedAt: clock, type,
+        source: 'opencode.event', eventID: `evt_${arrival}`, sourceTime: clock,
+        sourceSequence: arrival, sourceVersion: 1, sourceAggregateID: sessionID,
+        projectID: 'prj_synth', sessionID, executionID: null, messageID, ordinal: 0,
+        content: null, status: 'captured', omissions: [], redactions: [],
+        ...extra,
+      };
+      rows.push(row);
+    };
+    const stepStarted = (sessionID, messageID, model) => eventRow(sessionID, messageID,
+      'session.step.started', {
+        measurement: { kind: 'model-step', phase: 'started', model, startedAt: clock + 10,
+          tokens: null, costUSD: null, finish: null, error: null },
+      });
+    const stepEnded = (sessionID, messageID, tokens, costUSD) => eventRow(sessionID, messageID,
+      'session.step.ended', {
+        measurement: { kind: 'model-step', phase: 'ended', model: null, startedAt: null,
+          tokens, costUSD, finish: 'stop', error: null },
+      });
+
+    const alpha = { providerID: 'synthetic', id: 'alpha' };
+    const microModel = { providerID: 'synthetic', id: 'micro' };
+    const zeroModel = { providerID: 'synthetic', id: 'zero' };
+    const absentModel = { providerID: 'synthetic', id: 'absent' };
+
+    stepStarted(rootSessionID, 'msg_fmt_a1', alpha);
+    stepEnded(rootSessionID, 'msg_fmt_a1', tok(10, 2), 0.05);
+    stepStarted(rootSessionID, 'msg_fmt_a2', alpha);
+    stepEnded(rootSessionID, 'msg_fmt_a2', tok(5, 1), 0.01);
+    stepStarted(rootSessionID, 'msg_fmt_micro', microModel);
+    stepEnded(rootSessionID, 'msg_fmt_micro', tok(4, 1), 4e-7);
+    stepStarted(rootSessionID, 'msg_fmt_zero', zeroModel);
+    stepEnded(rootSessionID, 'msg_fmt_zero', tok(3, 1), 0);
+    stepStarted(rootSessionID, 'msg_fmt_absent', absentModel);
+
+    await writeFile(join(captureDirectory, `${captureID}.jsonl`),
+      `${rows.map(row => JSON.stringify(row)).join('\n')}\n`);
+    await writeFile(join(dataDirectory, 'executions.json'), `${JSON.stringify({
+      version: 1,
+      executions: [{
+        id: executionID, requestKey: 'proj-models-contract', project: projectDirectory,
+        status: 'succeeded', dispatch: 'admitted', createdAt: clock, dispatchedAt: clock,
+        finishedAt: clock, sessionID: rootSessionID, promptMessageID: 'msg_fmt_a1',
+        requestedAgent: null, requestedModel: null, requestedCommand: null,
+        knownAgent: null, knownAgentSource: null, knownModel: null, knownModelSource: null,
+        selectionObservedAt: null, stop: { requested: false, requestedAt: null },
+      }],
+    })}\n`);
+    const configPath = join(root, 'webapp.local.json');
+    await writeFile(configPath, JSON.stringify({
+      version: 1, opencodeURL: 'http://127.0.0.1:1', opencodePassword: 'synthetic-password',
+      projectDirectory, captureDirectory, dataDirectory,
+    }));
+    const app = await startApp({ configPath });
+    t.after(async () => {
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const traceRes = await traceOf(app, executionID);
+    assert.equal(traceRes.status, 200);
+    const trace = traceRes.body;
+    assert.equal(trace.readable, true);
+
+    const readerRows = runReader({ captureDirectory }, rootSessionID, '--metrics');
+    const readerSteps = readerRows.filter(row => row.type === 'diagnostic.model-step');
+    assert.equal(trace.metrics.steps.length, readerSteps.length,
+      'the published steps diverged from the independent reader');
+    for (const messageID of ['msg_fmt_a1', 'msg_fmt_a2', 'msg_fmt_micro', 'msg_fmt_zero']) {
+      const published = trace.metrics.steps.find(step => step.messageID === messageID);
+      const readerStep = readerSteps.find(step => step.messageID === messageID);
+      assert.equal(published.costUSD.value, readerStep.costUSD.value,
+        `the original evidence value of ${messageID} must not change`);
+      assert.deepEqual(published.tokens.value, readerStep.tokens.value);
+    }
+    const absentStep = trace.metrics.steps.find(step => step.messageID === 'msg_fmt_absent');
+    assert.equal(absentStep.tokens.value, null);
+    assert.equal(absentStep.costUSD.value, null);
+    assert.ok(absentStep.evidence.length >= 1, 'the original evidence reference of the absent step must stay');
+
+    const byKey = new Map(trace.metrics.models
+      .map(group => [group.model ? `${group.model.providerID}/${group.model.id}` : null, group]));
+    assert.deepEqual([...byKey.keys()],
+      ['synthetic/absent', 'synthetic/alpha', 'synthetic/micro', 'synthetic/zero']);
+
+    const alphaGroup = byKey.get('synthetic/alpha');
+    assert.equal(alphaGroup.costUSD.value, 0.05 + 0.01,
+      'the aggregate must preserve the raw decimal sum, not a rounded value');
+    assert.notEqual(alphaGroup.costUSD.value, 0.06,
+      'the contract must not silently absorb the floating-point noise of the sum');
+    assert.deepEqual(alphaGroup.tokens.value, tok(15, 3));
+    assert.equal(alphaGroup.tokens.contributingSteps, 2);
+    assert.equal(alphaGroup.costUSD.contributingSteps, 2);
+    assert.equal(alphaGroup.tokens.unknownSteps, 0);
+    assert.equal(alphaGroup.costUSD.unknownSteps, 0);
+    assert.equal(alphaGroup.ambiguousSteps, 0);
+    assert.equal(alphaGroup.failedWithConsumption, 0);
+    for (const category of ['input', 'output', 'reasoning']) {
+      assert.equal(typeof alphaGroup.tokens.value[category], 'number');
+    }
+    assert.equal(typeof alphaGroup.tokens.value.cache.read, 'number');
+    assert.equal(typeof alphaGroup.tokens.value.cache.write, 'number');
+
+    const microGroup = byKey.get('synthetic/micro');
+    assert.equal(microGroup.costUSD.value, 4e-7);
+    assert.ok(microGroup.costUSD.value > 0 && microGroup.costUSD.value < 5e-7,
+      'a positive cost below 5e-7 must stay a small positive number, never zero nor null');
+
+    const zeroGroup = byKey.get('synthetic/zero');
+    assert.equal(zeroGroup.costUSD.value, 0,
+      'a reported zero must stay an observed zero, distinct from absence');
+    assert.deepEqual(zeroGroup.tokens.value, tok(3, 1));
+    assert.equal(zeroGroup.costUSD.contributingSteps, 1);
+    assert.equal(zeroGroup.costUSD.unknownSteps, 0);
+
+    const absentGroup = byKey.get('synthetic/absent');
+    assert.equal(absentGroup.tokens.value, null,
+      'an absent tokens figure must be null, not an object of fabricated zeros');
+    assert.equal(absentGroup.costUSD.value, null);
+    assert.equal(absentGroup.tokens.contributingSteps, 0);
+    assert.equal(absentGroup.tokens.unknownSteps, 1);
+    assert.equal(absentGroup.costUSD.contributingSteps, 0);
+    assert.equal(absentGroup.costUSD.unknownSteps, 1);
+    assert.equal(absentGroup.ambiguousSteps, 0);
+
+    assert.equal(trace.metrics.models
+      .reduce((sum, group) => sum + group.steps.length, 0), readerSteps.length,
+      'the model groups lost or duplicated steps');
+  });
+
 test('la traza mantiene desconocidas una llamada sin desenlace y una relación sin llamada observada',
   { timeout: 480000 }, async t => {
     const instance = await fixture(t, { simulation: true, syntheticTools: true,

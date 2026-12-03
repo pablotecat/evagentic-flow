@@ -4,10 +4,12 @@ import type {
   ModelUsage,
   ModelUsageStep,
   TokenCounts,
+  TokenSums,
   TraceMeasurement,
   TraceResponse,
 } from '../api/types';
 import { evidenceText, isoOrUnobserved, uniqueKeys } from '../lib/trace';
+import { formatCostUSD } from '../lib/format';
 import { noticeClass } from '../lib/ui';
 
 type Props = {
@@ -47,7 +49,7 @@ const numberOrUnknown = (value: number | null): string =>
 
 const tokensPresent = (metric: { value: TokenCounts | null }): TokenCounts | null => metric.value;
 
-const tokenValue = (value: TokenCounts | null, key: string): number | null => {
+const tokenValue = (value: TokenCounts | TokenSums | null, key: string): number | null => {
   if (value === null) return null;
   if (key.startsWith('cache.')) {
     const cache = value.cache;
@@ -87,9 +89,6 @@ const metricProvenance = (metric: TokensOrCost): string => `estado: ${metric.sta
   + `${metric.basis ? ` · base: ${metric.basis}` : ''}`;
 
 type TokensOrCost = CostMetric | { value: TokenCounts | null; status: string; source: string | null; scope: string; basis?: string };
-
-const formatCostUSD = (value: number | null | undefined): string =>
-  value === null || value === undefined ? 'desconocido' : `${value} USD`;
 
 const costCell = (metric: CostMetric): string => formatCostUSD(metric.value);
 
@@ -221,6 +220,8 @@ export function TraceMetricsView({ trace }: Props) {
               OpenCode y no miden el consumo del proveedor. Cada cifra se compone sólo de los pasos
               observados de ese modelo: los acumulados de sesión y la compactación no se suman a los
               pasos y los despachos y reintentos no añaden consumo. Un modelo desconocido queda aparte.
+              Las sumas de coste se presentan sin el ruido de la aritmética de coma flotante y sin
+              redondear a cero un positivo pequeño; el valor del contrato no se recorta.
             </p>
             <div className="overflow-x-auto">
               <table data-metrics-models aria-label="Coste estimado y tokens por proveedor y modelo" className={tableClass}>
