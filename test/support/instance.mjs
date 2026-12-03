@@ -15,11 +15,11 @@ const temporary = process.env.OPENCODE_TEST_TMP ?? (process.platform === 'win32'
 let installed;
 let simulationHome;
 
-export async function packagePlugin(source = repository) {
+export async function packagePlugin(source = repository, { ignoreScripts = false } = {}) {
   const root = await mkdtemp(join(temporary, 'recorder-package-'));
   const npm = process.env.npm_execpath ?? join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
-  const packed = JSON.parse(execFileSync(process.execPath,
-    [npm, 'pack', '--json', '--pack-destination', root], { cwd: source, encoding: 'utf8' }));
+  const packArgs = [npm, 'pack', '--json', '--pack-destination', root, ...(ignoreScripts ? ['--ignore-scripts'] : [])];
+  const packed = JSON.parse(execFileSync(process.execPath, packArgs, { cwd: source, encoding: 'utf8' }));
   execFileSync(process.execPath, [npm, 'install', '--offline', '--ignore-scripts', '--omit=dev',
     '--no-audit', '--no-fund', '--prefix', root, join(root, packed[0].filename)], { encoding: 'utf8' });
   const directory = join(root, 'node_modules/@evagentic/recorder');

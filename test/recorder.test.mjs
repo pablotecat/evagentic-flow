@@ -15,8 +15,7 @@ test('un paquete del registrador sin compilar interrumpe el arnés antes de arra
     scripts: { prepack: 'node unbuilt-build.mjs' } }));
   await writeFile(join(unbuilt, 'unbuilt-build.mjs'), ["import { mkdir, writeFile } from 'node:fs/promises';",
     "await mkdir('dist', { recursive: true });", "await writeFile('dist/index.js', 'export default null;');", ''].join('\n'));
-  await writeFile(join(unbuilt, '.npmrc'), 'ignore-scripts=true\n');
-  await assert.rejects(packagePlugin(unbuilt), /dist\/index\.js[\s\S]*npm run build/);
+  await assert.rejects(packagePlugin(unbuilt, { ignoreScripts: true }), /dist\/index\.js[\s\S]*npm run build/);
   const built = await mkdtemp(join(parent, 'recorder-built-'));
   await writeFile(join(built, 'package.json'), JSON.stringify({ name: '@evagentic/recorder',
     version: '0.0.0-synthetic-built', private: true, files: ['dist'] }));
