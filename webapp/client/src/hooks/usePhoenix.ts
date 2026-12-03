@@ -44,6 +44,9 @@ export function usePhoenix(executionId: string, terminal: boolean): PhoenixPanel
         const body = await api<PhoenixState>(`/api/executions/${encodeURIComponent(targetId)}/phoenix`);
         if (!cancelled && activeExecutionRef.current === targetId && loadSeqRef.current === seq) {
           setLoaded({ executionId: targetId, enabled: true, closed: body.closed, trace: body.trace ?? null });
+          if (body.trace) {
+            setScopedError(current => (current?.executionId === targetId ? null : current));
+          }
         }
       } catch {
         if (!cancelled && activeExecutionRef.current === targetId && loadSeqRef.current === seq) {
